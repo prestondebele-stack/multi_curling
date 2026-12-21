@@ -14,8 +14,19 @@ const CurlingNetwork = (() => {
     let lastPongTime = Date.now();
     let isReconnecting = false;       // Guard against parallel reconnect cycles
     let hasActiveGame = false;        // True once game_start or reconnected received
-    let isAsyncGame = false;          // v126d: True for async games — use resume_game on reconnect
-    // v112: lastThrowSeq removed — server is authoritative, no more throw_settled
+    let isAsyncGame = false;          // v126d: True for async games
+    let seatToken = null;             // v130: secret proving which seat is ours (survives guest rejoin)
+    let seatTaken = false;            // v130: another tab/device took our seat — don't auto-rejoin
+    const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // v130: games persist server-side now
+    let pongVerifyTimer = null;
+
+    // v130: Keep a connection whenever we're in a game OR signed in (lobby needs
+    // live My Games / invites too). Only an explicit disconnect() stops this.
+    function wantConnection() {
+        if (intentionalClose) return false;
+        if (roomCode) return true;
+        try { return !!localStorage.getItem('curling_token'); } catch (_) { return false; }
+    }
 
     // Persist active game session to sessionStorage + localStorage so page refresh,
     // back swipe, AND full tab close/reopen can rejoin.
@@ -31,6 +42,10 @@ const CurlingNetwork = (() => {
                 sessionStorage.setItem('curling_active_team', myTeam);
                 localStorage.setItem('curling_active_team', myTeam);
             }
+            if (seatToken) {
+                sessionStorage.setItem('curling_seat_token', seatToken);
+                localStorage.setItem('curling_seat_token', seatToken);
+            }
             localStorage.setItem('curling_session_ts', String(Date.now()));
         } catch (e) { /* storage unavailable */ }
     }
@@ -38,10 +53,64 @@ const CurlingNetwork = (() => {
         try {
             sessionStorage.removeItem('curling_active_room');
             sessionStorage.removeItem('curling_active_team');
+            sessionStorage.removeItem('curling_seat_token');
             localStorage.removeItem('curling_active_room');
             localStorage.removeItem('curling_active_team');
+            localStorage.removeItem('curling_seat_token');
             localStorage.removeItem('curling_session_ts');
         } catch (e) { /* storage unavailable */ }
+    }
+
+    // v130: The one rejoin message. The server identifies our seat by the
+    // signed-in user (authToken) or by seatToken — never by a guess.
+    function sendRejoin() {
+        if (!roomCode) return false;
+        seatTaken = false;
+        let authToken = null;
+        try { authToken = localStorage.getItem('curling_token'); } catch (_) { }
+        return send({
+            type: 'reconnect',
+            code: roomCode,
+            team: myTeam || undefined,
+            seatToken: seatToken || undefined,
+            authToken: authToken || undefined,
+        });
+    }
+
+    function sendPresence(visible) {
+        if (roomCode) send({ type: 'presence', visible });
+    }
+
+    // v130: Verify the socket is truly alive (mobile browsers keep dead sockets
+    // "OPEN" after an app switch). Always arms the zombie check — the old
+    // sendPing() did not, which left the client waiting forever.
+    function verifyConnection() {
+        if (!(ws && ws.readyState === WebSocket.OPEN)) {
+            if (ws && ws.readyState === WebSocket.CONNECTING) return;
+            if (wantConnection()) {
+                reconnectAttempts = 0;
+                isReconnecting = false;
+                attemptReconnect();
+            }
+            return;
+        }
+        if (pongVerifyTimer) { clearTimeout(pongVerifyTimer); pongVerifyTimer = null; }
+        lastPongTime = Date.now();
+        send({ type: 'ping' });
+        startHeartbeat();
+        pongVerifyTimer = setTimeout(() => {
+            pongVerifyTimer = null;
+            if (ws && ws.readyState === WebSocket.OPEN && wantConnection()) {
+                console.log('[VERIFY] No pong in 3s — connection is a zombie, reconnecting');
+                const dead = ws;
+                ws = null;
+                try { dead.close(); } catch (_) { }
+                reconnectAttempts = 0;
+                isReconnecting = false;
+                if (callbacks.onDisconnect) callbacks.onDisconnect();
+                attemptReconnect();
+            }
+        }, 3000);
     }
 
     // Event callbacks
@@ -112,6 +181,12 @@ const CurlingNetwork = (() => {
         onConnectionVerified: null,
         // Chat
         onChatMessage: null,
+        // v130
+        onState: null,
+        onSeatTaken: null,
+        onGameModeChanged: null,
+        onThrowAck: null,
+        onSocketReopened: null,
     };
 
     function send(data) {
@@ -140,7 +215,16 @@ const CurlingNetwork = (() => {
                 const sinceLastPong = Date.now() - lastPongTime;
                 if (sinceLastPong > 25000 && ws && ws.readyState === WebSocket.OPEN) {
                     console.log('[HEARTBEAT] No response for 25s (tab visible), forcing reconnect');
-                    ws.close();
+                    const dead = ws;
+                    ws = null;
+                    try { dead.close(); } catch (_) { }
+                    stopHeartbeat();
+                    if (wantConnection()) {
+                        if (callbacks.onDisconnect) callbacks.onDisconnect();
+                        reconnectAttempts = 0;
+                        isReconnecting = false;
+                        attemptReconnect();
+                    }
                     return;
                 }
             }
@@ -170,12 +254,29 @@ const CurlingNetwork = (() => {
                 if (pongVerifyTimer) {
                     clearTimeout(pongVerifyTimer);
                     pongVerifyTimer = null;
-                    // v112: Pass server's authoritative state for sync
                     if (callbacks.onConnectionVerified) callbacks.onConnectionVerified({
+                        inRoom: data.inRoom || null,
+                        seq: data.seq,
+                        epoch: data.epoch,
                         currentTeam: data.currentTeam,
                         throwInProgress: data.throwInProgress,
                     });
                 }
+                break;
+
+            // v130: full authoritative snapshot (reply to get_state / duplicate throw)
+            case 'state':
+                if (callbacks.onState) callbacks.onState(data);
+                break;
+
+            case 'seat_taken':
+                seatTaken = true;
+                if (callbacks.onSeatTaken) callbacks.onSeatTaken(data);
+                break;
+
+            case 'game_mode_changed':
+                if (data.mode === 'async') isAsyncGame = true;
+                if (callbacks.onGameModeChanged) callbacks.onGameModeChanged(data);
                 break;
 
             case 'room_created':
@@ -205,16 +306,19 @@ const CurlingNetwork = (() => {
             case 'game_start':
                 myTeam = data.yourTeam;
                 if (data.roomCode) roomCode = data.roomCode;
-                if (data.isAsync) isAsyncGame = true;
+                isAsyncGame = !!data.isAsync;
+                if (data.seatToken) seatToken = data.seatToken;
+                seatTaken = false;
                 reconnectAttempts = 0;
                 isReconnecting = false;
                 hasActiveGame = true;
                 saveActiveSession();
-                if (callbacks.onGameStart) callbacks.onGameStart({ yourTeam: data.yourTeam, opponent: data.opponent || null, totalEnds: data.totalEnds || 6, isAsync: data.isAsync || false, roomCode: data.roomCode || roomCode, opponentOnline: data.opponentOnline });
+                if (callbacks.onGameStart) callbacks.onGameStart({ yourTeam: data.yourTeam, opponent: data.opponent || null, totalEnds: data.totalEnds || 6, isAsync: data.isAsync || false, roomCode: data.roomCode || roomCode, opponentOnline: data.opponentOnline, gameState: data.gameState || null });
                 break;
 
             case 'throw_ack':
                 console.log('[NET] Throw acknowledged by server — physics running on server');
+                if (callbacks.onThrowAck) callbacks.onThrowAck(data);
                 break;
 
             case 'throw_rejected':
@@ -222,6 +326,7 @@ const CurlingNetwork = (() => {
                 if (callbacks.onThrowRejected) callbacks.onThrowRejected({
                     reason: data.reason,
                     serverCurrentTeam: data.serverCurrentTeam,
+                    gameState: data.gameState || null,
                 });
                 break;
 
@@ -289,7 +394,9 @@ const CurlingNetwork = (() => {
             case 'reconnected':
                 myTeam = data.yourTeam;
                 if (data.roomCode) roomCode = data.roomCode;
-                if (data.isAsync) isAsyncGame = true;
+                isAsyncGame = !!data.isAsync;
+                if (data.seatToken) seatToken = data.seatToken;
+                seatTaken = false;
                 reconnectAttempts = 0;
                 isReconnecting = false;
                 hasActiveGame = true;
@@ -306,19 +413,16 @@ const CurlingNetwork = (() => {
                 break;
 
             case 'reconnect_failed':
-                // Server says the room is gone or both slots are full.
-                // If we have an active game, DON'T give up — retry.
-                // The server may still be processing the old socket's close.
-                if (hasActiveGame && reconnectAttempts < 30) {
+                // v130: 'not_found' / 'not_your_game' are definitive — the game is
+                // gone or isn't ours. Only transient errors are retried.
+                if (hasActiveGame && reconnectAttempts < 10 && data.reason === 'error') {
                     reconnectAttempts++;
                     const retryDelay = Math.min(500 * Math.pow(2, reconnectAttempts - 1), 8000);
                     console.log('[RECONNECT] Server returned reconnect_failed but game active — retrying in ' + retryDelay + 'ms (attempt ' + reconnectAttempts + ')');
                     // If ws is still open, just re-send the reconnect message after a delay
                     // (no need to open a new ws — the connection is fine, slot just isn't free yet)
                     if (ws && ws.readyState === WebSocket.OPEN && roomCode) {
-                        setTimeout(() => {
-                            send({ type: 'reconnect', code: roomCode, team: myTeam || undefined });
-                        }, retryDelay);
+                        setTimeout(() => { sendRejoin(); }, retryDelay);
                     } else {
                         // Connection is dead — use the full reconnect cycle
                         isReconnecting = false;
@@ -327,8 +431,10 @@ const CurlingNetwork = (() => {
                 } else {
                     isReconnecting = false;
                     hasActiveGame = false;
+                    roomCode = null;
+                    seatToken = null;
                     clearActiveSession();
-                    if (callbacks.onReconnectFailed) callbacks.onReconnectFailed();
+                    if (callbacks.onReconnectFailed) callbacks.onReconnectFailed({ reason: data.reason || null });
                 }
                 break;
 
@@ -476,28 +582,30 @@ const CurlingNetwork = (() => {
     }
 
     function attemptReconnect() {
-        // Cancel any pending reconnect timer to avoid stacking
+        // If we already have a healthy connection, no need to reconnect
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+            isReconnecting = false;
+            return;
+        }
+
+        // If another reconnect cycle is already scheduled/connecting, leave it
+        // alone. (v130: this check must come BEFORE clearing the timer — the
+        // dead socket's late close event used to cancel the pending attempt
+        // and then bail here, stranding the client on "Reconnecting…".)
+        if (isReconnecting) return;
+
+        // Cancel any stale timer to avoid stacking
         if (reconnectTimer) {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;
         }
 
-        // If we already have a healthy connection, no need to reconnect
-        if (ws && ws.readyState === WebSocket.OPEN) {
-            isReconnecting = false;
-            return;
-        }
+        if (!wantConnection()) return;
 
-        // If another reconnect cycle is already running, skip
-        if (isReconnecting) return;
-
-        if (!roomCode) {
-            if (callbacks.onReconnectFailed) callbacks.onReconnectFailed();
-            return;
-        }
-
-        // If we have an active game, NEVER give up — keep trying
-        const maxAttempts = hasActiveGame ? Infinity : 30;
+        // Keep trying forever (backoff caps at 8s). Giving up on a live game is
+        // what used to strand players after an app switch.
+        const maxAttempts = Infinity;
         if (reconnectAttempts >= maxAttempts) {
             isReconnecting = false;
             hasActiveGame = false;
@@ -531,24 +639,21 @@ const CurlingNetwork = (() => {
 
             newWs.onopen = () => {
                 ws = newWs;
-                ws.onmessage = handleMessage;
-                ws.onclose = handleClose;
+                ws.onmessage = (ev) => { if (thisWs === ws) handleMessage(ev); };
+                ws.onclose = (ev) => { if (thisWs === ws || !ws) handleClose(ev); };
                 ws.onerror = (evt) => {
                     console.error('[NET] WS error after reconnect open:', evt.type || 'unknown');
                 };
                 isReconnecting = false;
                 startHeartbeat();
-                // v126d: For async games, skip reconnect (room likely not in memory).
-                // token_login will fire auth_success → game.js sends resume_game.
-                if (!isAsyncGame) {
-                    // Try to rejoin room (include team hint to preserve original slot)
-                    send({ type: 'reconnect', code: roomCode, team: myTeam || undefined });
-                }
-                // Re-auth with saved token if available
+                // Re-auth for lobby features, then rejoin the seat (the rejoin
+                // carries the auth token itself, so ordering doesn't matter).
                 const savedToken = localStorage.getItem('curling_token');
                 if (savedToken) {
                     send({ type: 'token_login', token: savedToken });
                 }
+                if (roomCode && !seatTaken) sendRejoin();
+                if (callbacks.onSocketReopened) callbacks.onSocketReopened({ inGame: !!roomCode });
             };
 
             newWs.onerror = (evt) => {
@@ -559,11 +664,11 @@ const CurlingNetwork = (() => {
             newWs.onclose = () => {
                 // ONLY continue reconnecting if this WebSocket is still the current one.
                 // If a newer WebSocket already took over, ignore this stale close event.
-                if (thisWs !== ws && ws && ws.readyState === WebSocket.OPEN) {
-                    return; // A newer connection is already working — ignore
+                if (thisWs !== ws && ws && ws.readyState !== WebSocket.CLOSED) {
+                    return; // A newer connection is already working/connecting — ignore
                 }
                 isReconnecting = false;
-                if (roomCode && !intentionalClose) {
+                if (wantConnection()) {
                     attemptReconnect();
                 }
             };
@@ -584,7 +689,7 @@ const CurlingNetwork = (() => {
             return;
         }
 
-        if (!intentionalClose && roomCode) {
+        if (wantConnection()) {
             if (callbacks.onDisconnect) callbacks.onDisconnect();
             attemptReconnect();
         }
@@ -594,41 +699,29 @@ const CurlingNetwork = (() => {
     // When the tab is backgrounded, Android Chrome kills the TCP connection
     // but the JS WebSocket.readyState may still report OPEN (stale state).
     // We MUST verify the connection is truly alive by demanding a pong.
-    let pongVerifyTimer = null;
 
+    // v130: Tell the server whether we're looking at the game (drives the
+    // opponent's "away" indicator and the "your turn" push), and verify the
+    // connection the moment we come back.
     document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) {
-            if (pongVerifyTimer) { clearTimeout(pongVerifyTimer); pongVerifyTimer = null; }
-
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                // Connection CLAIMS to be open — verify with a fast pong check.
-                // If no pong in 3 seconds, the TCP pipe is dead. Force reconnect.
-                lastPongTime = Date.now();
-                send({ type: 'ping' });
-                startHeartbeat();
-
-                pongVerifyTimer = setTimeout(() => {
-                    pongVerifyTimer = null;
-                    const elapsed = Date.now() - lastPongTime;
-                    if (elapsed >= 2900 && ws && ws.readyState === WebSocket.OPEN && roomCode) {
-                        // No pong received — connection is zombie. Kill and reconnect.
-                        console.log('[VISIBILITY] No pong in 3s after refocus — forcing reconnect');
-                        ws.close();
-                        reconnectAttempts = 0;
-                        isReconnecting = false;
-                        attemptReconnect();
-                    }
-                }, 3000);
-            } else if (ws && ws.readyState === WebSocket.CONNECTING) {
-                // Connection in progress, just wait
-            } else if (roomCode && !intentionalClose) {
-                // Connection was actually lost while tab was hidden — reconnect
-                console.log('[VISIBILITY] Connection lost while hidden, reconnecting');
-                reconnectAttempts = 0;
-                isReconnecting = false; // Force allow new cycle
-                attemptReconnect();
-            }
+        if (document.hidden) {
+            sendPresence(false);
+            return;
         }
+        if (seatTaken) return; // another device has this game — wait for "Play here"
+        if (!wantConnection()) return;
+        if (ws && ws.readyState === WebSocket.OPEN) sendPresence(true);
+        verifyConnection();
+    });
+
+    // bfcache restore (iOS Safari back/forward, some Android app switches)
+    window.addEventListener('pageshow', (e) => {
+        if (e.persisted && !seatTaken && wantConnection()) verifyConnection();
+    });
+
+    window.addEventListener('focus', () => {
+        // Some Android WebViews skip visibilitychange — focus is a cheap backup
+        if (!document.hidden && roomCode && !seatTaken && Date.now() - lastPongTime > 15000) verifyConnection();
     });
 
     // --- Network online/offline handling ---
@@ -643,34 +736,8 @@ const CurlingNetwork = (() => {
 
     window.addEventListener('online', () => {
         console.log('[NETWORK] Device came back online');
-        if (!roomCode || intentionalClose) return;
-
-        // Connection may have died while offline. Verify with ping/pong
-        // (same 3s zombie-check pattern as visibilitychange).
-        if (ws && ws.readyState === WebSocket.OPEN) {
-            if (pongVerifyTimer) { clearTimeout(pongVerifyTimer); pongVerifyTimer = null; }
-            lastPongTime = Date.now();
-            send({ type: 'ping' });
-            startHeartbeat();
-
-            pongVerifyTimer = setTimeout(() => {
-                pongVerifyTimer = null;
-                const elapsed = Date.now() - lastPongTime;
-                if (elapsed >= 2900 && ws && ws.readyState === WebSocket.OPEN && roomCode) {
-                    console.log('[NETWORK] No pong after coming online — forcing reconnect');
-                    ws.close();
-                    reconnectAttempts = 0;
-                    isReconnecting = false;
-                    attemptReconnect();
-                }
-            }, 3000);
-        } else if (roomCode && !intentionalClose) {
-            // WebSocket already dead — reconnect immediately
-            console.log('[NETWORK] Online but WebSocket dead — reconnecting');
-            reconnectAttempts = 0;
-            isReconnecting = false;
-            attemptReconnect();
-        }
+        if (!wantConnection() || seatTaken) return;
+        verifyConnection();
     });
 
     // --- Tab close / navigation away ---
@@ -679,6 +746,7 @@ const CurlingNetwork = (() => {
     window.addEventListener('pagehide', () => {
         // Persist session so a full tab close + reopen can rejoin
         saveActiveSession();
+        sendPresence(false);
     });
 
     // Public API
@@ -686,6 +754,8 @@ const CurlingNetwork = (() => {
         connect(url) {
             serverUrl = url;
             intentionalClose = false;
+            // Already connected (e.g. lobby → game) — don't open a second socket
+            if (ws && ws.readyState === WebSocket.OPEN) return Promise.resolve();
 
             return new Promise((resolve, reject) => {
                 try {
@@ -701,8 +771,9 @@ const CurlingNetwork = (() => {
                     resolve();
                 };
 
-                ws.onmessage = handleMessage;
-                ws.onclose = handleClose;
+                const thisWs = ws;
+                ws.onmessage = (ev) => { if (thisWs === ws) handleMessage(ev); };
+                ws.onclose = (ev) => { if (thisWs === ws || !ws) handleClose(ev); };
                 ws.onerror = () => {
                     reject(new Error('WebSocket connection failed'));
                 };
@@ -728,6 +799,8 @@ const CurlingNetwork = (() => {
             }
             myTeam = null;
             roomCode = null;
+            seatToken = null;
+            seatTaken = false;
             isAsyncGame = false;
             reconnectAttempts = 0;
             clearActiveSession();
@@ -738,11 +811,33 @@ const CurlingNetwork = (() => {
         },
 
         // Rejoin active game after page refresh / back swipe
-        sendReconnect(code, team) {
-            roomCode = code;
+        sendReconnect(code, team, token) {
+            roomCode = code.toUpperCase();
             if (team) myTeam = team;
+            if (token) seatToken = token;
             hasActiveGame = true;
-            send({ type: 'reconnect', code: code.toUpperCase(), team: myTeam || undefined });
+            return sendRejoin();
+        },
+        // v130: re-take our seat (e.g. "Play here" after seat_taken)
+        rejoin() {
+            hasActiveGame = true;
+            if (ws && ws.readyState === WebSocket.OPEN) return sendRejoin();
+            seatTaken = false;
+            verifyConnection();
+            return false;
+        },
+        requestState() { return send({ type: 'get_state' }); },
+        verifyConnection() { verifyConnection(); },
+        sendPresence(visible) { sendPresence(visible); },
+        // Called when leaving a game screen so we stop auto-rejoining it
+        forgetGame() {
+            roomCode = null;
+            seatToken = null;
+            myTeam = null;
+            hasActiveGame = false;
+            isAsyncGame = false;
+            seatTaken = false;
+            clearActiveSession();
         },
 
         // Lobby
@@ -752,7 +847,7 @@ const CurlingNetwork = (() => {
         leaveQueue() { send({ type: 'leave_queue' }); },
 
         // Connectivity
-        sendPing() { send({ type: 'ping' }); },
+        sendPing() { verifyConnection(); },
 
         // Gameplay
         // v112: sendThrow includes sweepLevel — server runs physics
@@ -764,6 +859,7 @@ const CurlingNetwork = (() => {
                 spinDir: params.spinDir,
                 spinAmount: params.spinAmount,
                 sweepLevel: params.sweepLevel || 'none',
+                throwId: params.throwId || undefined,
             });
         },
         sendSweepChange(level) { send({ type: 'sweep_change', level }); },
@@ -802,7 +898,14 @@ const CurlingNetwork = (() => {
         // Async Multiplayer (v123)
         sendGetMyGames() { send({ type: 'get_my_games' }); },
         sendCreateAsyncGame(totalEnds) { send({ type: 'create_async_game', totalEnds }); },
-        sendResumeGame(code) { send({ type: 'resume_game', code }); },
+        sendResumeGame(code) {
+            roomCode = (code || '').toUpperCase();
+            hasActiveGame = true;
+            seatTaken = false;
+            let authToken = null;
+            try { authToken = localStorage.getItem('curling_token'); } catch (_) { }
+            return send({ type: 'resume_game', code: roomCode, authToken: authToken || undefined });
+        },
         sendJoinAsyncGame(code) { send({ type: 'join_async_game', code }); },
         sendForfeitGame(code) { send({ type: 'forfeit_game', code }); },
         sendCancelGame(code) { send({ type: 'cancel_game', code }); },
@@ -892,6 +995,12 @@ const CurlingNetwork = (() => {
         onConnectionVerified(cb) { callbacks.onConnectionVerified = cb; },
         // Chat
         onChatMessage(cb) { callbacks.onChatMessage = cb; },
+        // v130
+        onState(cb) { callbacks.onState = cb; },
+        onSeatTaken(cb) { callbacks.onSeatTaken = cb; },
+        onGameModeChanged(cb) { callbacks.onGameModeChanged = cb; },
+        onThrowAck(cb) { callbacks.onThrowAck = cb; },
+        onSocketReopened(cb) { callbacks.onSocketReopened = cb; },
         // v112: Legacy no-op registrations (for any old code paths)
         onOpponentThrow(cb) { /* no-op in v112 */ },
         onAuthoritativeState(cb) { /* no-op in v112 */ },
@@ -909,20 +1018,23 @@ const CurlingNetwork = (() => {
             try {
                 const code = sessionStorage.getItem('curling_active_room');
                 const team = sessionStorage.getItem('curling_active_team');
-                if (code) return { roomCode: code, myTeam: team || null };
+                const tok = sessionStorage.getItem('curling_seat_token');
+                if (code) return { roomCode: code, myTeam: team || null, seatToken: tok || null };
             } catch (e) { /* sessionStorage unavailable */ }
             // 2) Fall back to localStorage (survives tab close, 6-minute TTL)
             try {
                 const code = localStorage.getItem('curling_active_room');
                 const team = localStorage.getItem('curling_active_team');
+                const tok = localStorage.getItem('curling_seat_token');
                 const ts = parseInt(localStorage.getItem('curling_session_ts') || '0', 10);
-                if (code && (Date.now() - ts) < 360000) {
-                    return { roomCode: code, myTeam: team || null };
+                if (code && (Date.now() - ts) < SESSION_TTL_MS) {
+                    return { roomCode: code, myTeam: team || null, seatToken: tok || null };
                 }
                 // Stale — clean up
                 if (code) {
                     localStorage.removeItem('curling_active_room');
                     localStorage.removeItem('curling_active_team');
+                    localStorage.removeItem('curling_seat_token');
                     localStorage.removeItem('curling_session_ts');
                 }
             } catch (e) { /* localStorage unavailable */ }
