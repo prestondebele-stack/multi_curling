@@ -141,9 +141,13 @@ const CurlingPhysics = (() => {
         return minSpeed + (maxSpeed - minSpeed) * (t * t * 0.3 + t * 0.7);
     }
 
+    // v130: thresholds match where an unswept stone actually stops
+    // (<18% short of the hog line, 18-28% guard zone, 28-35.5% in the house,
+    // above that through the back). Sweeping carries a stone further.
     function weightLabel(weightPercent) {
-        if (weightPercent < 15) return 'Guard';
-        if (weightPercent < 35) return 'Draw';
+        if (weightPercent < 18) return 'Too light';
+        if (weightPercent < 28) return 'Guard';
+        if (weightPercent < 35.5) return 'Draw';
         if (weightPercent < 55) return 'Hack';
         if (weightPercent < 75) return 'Takeout';
         return 'Peel';

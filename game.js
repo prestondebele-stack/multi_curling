@@ -2000,25 +2000,34 @@
         ctx.restore();
 
         // Spin indicator (small arrow when moving)
+        // v130: omega > 0 = clockwise on screen (in-turn), < 0 = counter-clockwise.
+        // The out-turn arrow is a true mirror image of the in-turn one, and the
+        // head is built from the arc's direction of travel (the old fixed-offset
+        // head made the out-turn arrow point clockwise too).
         if (stone.moving && Math.abs(stone.omega) > 0.1) {
+            const dir = stone.omega > 0 ? 1 : -1;
             const arrowR = r + 5;
-            const arrowAngle = stone.omega > 0 ? Math.PI * 0.25 : -Math.PI * 0.25;
-            ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+            const mid = dir > 0 ? Math.PI * 0.25 : Math.PI * 0.75; // lower-right / lower-left
+            const startAngle = mid - dir * 0.8;
+            const endAngle = mid + dir * 0.8;
+            ctx.strokeStyle = 'rgba(0, 0, 0, 0.8)'; // dark: white was hard to see on the ice
             ctx.lineWidth = 2;
+            ctx.lineCap = 'round';
             ctx.beginPath();
-            ctx.arc(cx, cy, arrowR, arrowAngle - 0.8, arrowAngle + 0.8);
+            ctx.arc(cx, cy, arrowR, startAngle, endAngle, dir < 0);
             ctx.stroke();
 
-            // Arrow head
-            const endAngle = arrowAngle + (stone.omega > 0 ? 0.8 : -0.8);
+            // Arrow head at the end of the arc, pointing along the travel direction
             const ax = cx + arrowR * Math.cos(endAngle);
             const ay = cy + arrowR * Math.sin(endAngle);
-            const dir = stone.omega > 0 ? 1 : -1;
+            const tx = -Math.sin(endAngle) * dir;
+            const ty = Math.cos(endAngle) * dir;
+            const back = Math.atan2(-ty, -tx);
+            const head = 6;
             ctx.beginPath();
-            ctx.moveTo(ax, ay);
-            ctx.lineTo(ax + dir * 5, ay - 5);
-            ctx.moveTo(ax, ay);
-            ctx.lineTo(ax + dir * 5, ay + 5);
+            ctx.moveTo(ax + head * Math.cos(back - 0.5), ay + head * Math.sin(back - 0.5));
+            ctx.lineTo(ax, ay);
+            ctx.lineTo(ax + head * Math.cos(back + 0.5), ay + head * Math.sin(back + 0.5));
             ctx.stroke();
         }
     }
