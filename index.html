@@ -34,27 +34,63 @@
         <!-- Welcome screen - shown on first load -->
         <div id="welcome-screen">
             <div id="welcome-content">
-                <h1 id="welcome-title">Online Curling</h1>
-                <p id="welcome-subtitle">Choose how to play</p>
+                <div id="welcome-brand">
+                    <svg class="welcome-mark" viewBox="0 0 64 64" aria-hidden="true">
+                        <circle cx="32" cy="32" r="30" fill="#0f6e78"/>
+                        <circle cx="32" cy="32" r="20" fill="#eef1f5"/>
+                        <circle cx="32" cy="32" r="10" fill="#b3263a"/>
+                        <circle cx="32" cy="32" r="3.5" fill="#eef1f5"/>
+                        <circle cx="43" cy="22" r="8" fill="#878a90" stroke="#3a3d42" stroke-width="1.5"/>
+                        <circle cx="43" cy="22" r="5.5" fill="#f6c624"/>
+                        <path d="M40 22h7" stroke="#c9960f" stroke-width="2.4" stroke-linecap="round"/>
+                    </svg>
+                    <div>
+                        <h1 id="welcome-title">Online Curling</h1>
+                        <p id="welcome-subtitle">Real-time curling, stone for stone.</p>
+                    </div>
+                </div>
                 <div id="welcome-buttons">
-                    <button id="welcome-1p" class="welcome-btn">
-                        <span class="welcome-btn-icon">🤖</span>
-                        <span class="welcome-btn-label">1 Player</span>
-                        <span class="welcome-btn-desc">Play vs AI</span>
-                    </button>
-                    <button id="welcome-2p" class="welcome-btn">
-                        <span class="welcome-btn-icon">👥</span>
-                        <span class="welcome-btn-label">2 Player</span>
-                        <span class="welcome-btn-desc">Pass & Play</span>
-                    </button>
                     <button id="welcome-online" class="welcome-btn welcome-btn-primary">
-                        <span class="welcome-btn-icon">🌐</span>
-                        <span class="welcome-btn-label">Online</span>
-                        <span class="welcome-btn-desc">Play a friend</span>
+                        <svg class="welcome-btn-icon" viewBox="0 0 48 48" aria-hidden="true">
+                            <circle cx="20" cy="28" r="12" fill="#878a90"/>
+                            <circle cx="20" cy="28" r="8" fill="#d8343f"/>
+                            <path d="M16 28h9" stroke="#9b1d27" stroke-width="3" stroke-linecap="round"/>
+                            <path d="M34 14a10 10 0 0 1 6 9" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
+                            <path d="M33 7a17 17 0 0 1 13 16" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" opacity=".55"/>
+                        </svg>
+                        <span class="welcome-btn-text">
+                            <span class="welcome-btn-label">Online</span>
+                            <span class="welcome-btn-desc">Play a friend or a ranked match</span>
+                        </span>
                         <span id="welcome-online-badge"></span>
                     </button>
+                    <button id="welcome-1p" class="welcome-btn">
+                        <svg class="welcome-btn-icon" viewBox="0 0 48 48" aria-hidden="true">
+                            <circle cx="36" cy="14" r="9" fill="none" stroke="#0f9aa8" stroke-width="3"/>
+                            <circle cx="36" cy="14" r="3" fill="#b3263a"/>
+                            <path d="M14 36 Q16 20 30 17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="3 4" stroke-linecap="round"/>
+                            <circle cx="13" cy="37" r="8" fill="#878a90"/>
+                            <circle cx="13" cy="37" r="5.3" fill="#f6c624"/>
+                        </svg>
+                        <span class="welcome-btn-text">
+                            <span class="welcome-btn-label">Solo</span>
+                            <span class="welcome-btn-desc">Practice against the computer</span>
+                        </span>
+                    </button>
+                    <button id="welcome-2p" class="welcome-btn">
+                        <svg class="welcome-btn-icon" viewBox="0 0 48 48" aria-hidden="true">
+                            <circle cx="17" cy="26" r="11" fill="#878a90"/>
+                            <circle cx="17" cy="26" r="7.3" fill="#d8343f"/>
+                            <circle cx="32" cy="22" r="11" fill="#878a90" stroke="#1b2733" stroke-width="2"/>
+                            <circle cx="32" cy="22" r="7.3" fill="#f6c624"/>
+                        </svg>
+                        <span class="welcome-btn-text">
+                            <span class="welcome-btn-label">Pass &amp; Play</span>
+                            <span class="welcome-btn-desc">Two players, one device</span>
+                        </span>
+                    </button>
                 </div>
-                <a id="feedback-link" href="https://docs.google.com/forms/d/e/1FAIpQLSf7kM-JpK2Ib96Meje2M80oekRaQZzzRYp8T291vuurWQfCmA/viewform?usp=header" target="_blank" rel="noopener noreferrer">💬 Suggest a Feature</a>
+                <a id="feedback-link" href="https://docs.google.com/forms/d/e/1FAIpQLSf7kM-JpK2Ib96Meje2M80oekRaQZzzRYp8T291vuurWQfCmA/viewform?usp=header" target="_blank" rel="noopener noreferrer">Suggest a feature &rarr;</a>
             </div>
         </div>
 
@@ -121,8 +157,8 @@
                     <div id="spin-control">
                         <label>Spin: <span id="spin-value">In-turn</span></label>
                         <div id="spin-buttons">
-                            <button id="spin-cw" class="spin-btn active" title="In-turn (clockwise)">↻ In</button>
-                            <button id="spin-ccw" class="spin-btn" title="Out-turn (counter-clockwise)">↺ Out</button>
+                            <button id="spin-cw" class="spin-btn active" title="In-turn (clockwise)"><svg class="spin-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5.5" fill="currentColor" opacity=".35"/><path d="M12 12h4.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><path d="M12 3.2a8.8 8.8 0 1 1-8.3 5.9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M1.3 10.9L3.7 9.1 4.5 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>In</button>
+                            <button id="spin-ccw" class="spin-btn" title="Out-turn (counter-clockwise)"><svg class="spin-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5.5" fill="currentColor" opacity=".35"/><path d="M12 12h4.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><path d="M12 3.2a8.8 8.8 0 1 0 8.3 5.9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M22.7 10.9L20.3 9.1 19.5 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>Out</button>
                         </div>
                     </div>
                     <div id="spin-amount-control">
@@ -461,21 +497,21 @@
                 <h2>Welcome to Online Play!</h2>
                 <div class="guide-items">
                     <div class="guide-item">
-                        <span class="guide-icon">&#127919;</span>
+                        <span class="guide-icon guide-step">1</span>
                         <div>
                             <strong>Create Game</strong>
                             <p>Start a private game and share the invite link with a friend</p>
                         </div>
                     </div>
                     <div class="guide-item">
-                        <span class="guide-icon">&#9889;</span>
+                        <span class="guide-icon guide-step">2</span>
                         <div>
                             <strong>Quick Match</strong>
                             <p>Jump into a ranked game against another player online</p>
                         </div>
                     </div>
                     <div class="guide-item">
-                        <span class="guide-icon">&#128101;</span>
+                        <span class="guide-icon guide-step">3</span>
                         <div>
                             <strong>Friends</strong>
                             <p>Add friends by username, see who's online, and invite them to play</p>
@@ -491,7 +527,7 @@
                 <p id="tutorial-step-counter"></p>
                 <p id="tutorial-text"></p>
                 <div class="tutorial-buttons">
-                    <button id="tutorial-skip">Skip</button>
+                    <button id="tutorial-skip">Skip tips</button>
                     <button id="tutorial-next">Next</button>
                 </div>
             </div>

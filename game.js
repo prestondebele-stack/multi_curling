@@ -1737,8 +1737,9 @@
         ctx.fill();
 
         // Draw from outermost to innermost (painter's algorithm)
-        // 12-foot ring - BLUE
-        ctx.fillStyle = '#2a6cb6';
+        // v131: our own house palette (deep teal 12-foot, crimson 4-foot)
+        // 12-foot ring - TEAL
+        ctx.fillStyle = '#0f6e78';
         ctx.beginPath();
         ctx.arc(cx, cy, toCanvasLen(HOUSE.twelveFoot), 0, Math.PI * 2);
         ctx.fill();
@@ -1749,8 +1750,8 @@
         ctx.arc(cx, cy, toCanvasLen(HOUSE.eightFoot), 0, Math.PI * 2);
         ctx.fill();
 
-        // 4-foot ring - RED
-        ctx.fillStyle = '#cc3333';
+        // 4-foot ring - CRIMSON
+        ctx.fillStyle = '#b3263a';
         ctx.beginPath();
         ctx.arc(cx, cy, toCanvasLen(HOUSE.fourFoot), 0, Math.PI * 2);
         ctx.fill();
@@ -1915,87 +1916,99 @@
         const stoneSpeed = stone.moving ? (Math.hypot(stone.vx || 0, stone.vy || 0) || 1.2) : 0;
         drawStoneShadow(r, stoneSpeed);
 
-        ctx.rotate(stone.angle);
+        // v131: real-looking stone — granite body, team-coloured lid and a
+        // gooseneck handle. Body and lid are lit from a fixed top-left light,
+        // so they're drawn before rotating; only the handle turns with spin.
+        const isRedStone = stone.team === TEAMS.RED;
+        const lidColor = isRedStone ? '#d8343f' : '#f6c624';
+        const lidLight = isRedStone ? '#f0626b' : '#ffe37a';
+        const lidDark = isRedStone ? '#9b1d27' : '#c9960f';
+        const handleColor = isRedStone ? '#a51f2b' : '#d9a514';
 
-        // Stone body
-        const bodyColor = stone.team === TEAMS.RED ? '#e53935' : '#fdd835';
-        const bodyDark = stone.team === TEAMS.RED ? '#b71c1c' : '#f9a825';
-        const bodyLight = stone.team === TEAMS.RED ? '#ef5350' : '#ffee58';
-
-        // Gradient for 3D effect
-        const grad = ctx.createRadialGradient(-r * 0.2, -r * 0.2, r * 0.1, 0, 0, r);
-        grad.addColorStop(0, bodyLight);
-        grad.addColorStop(0.6, bodyColor);
-        grad.addColorStop(1, bodyDark);
-
-        ctx.fillStyle = grad;
+        // Granite body
+        const granite = ctx.createRadialGradient(-r * 0.35, -r * 0.35, r * 0.1, 0, 0, r);
+        granite.addColorStop(0, '#b9bcc1');
+        granite.addColorStop(0.55, '#878a90');
+        granite.addColorStop(1, '#55585e');
+        ctx.fillStyle = granite;
         ctx.beginPath();
         ctx.arc(0, 0, r, 0, Math.PI * 2);
         ctx.fill();
 
-        // Running band (darker ring)
-        ctx.strokeStyle = bodyDark;
-        ctx.lineWidth = Math.max(1, toCanvasLen(0.008));
+        // Striking band (darker ring near the edge)
+        ctx.strokeStyle = 'rgba(40, 42, 46, 0.55)';
+        ctx.lineWidth = Math.max(1, r * 0.08);
         ctx.beginPath();
-        ctx.arc(0, 0, r * 0.85, 0, Math.PI * 2);
+        ctx.arc(0, 0, r * 0.88, 0, Math.PI * 2);
         ctx.stroke();
 
-        // Handle - curved goose-neck shape so rotation is clearly visible
-        const handleLen = r * 0.75;
-        const handleW = Math.max(2, r * 0.16);
+        // Team-coloured lid
+        const lid = ctx.createRadialGradient(-r * 0.25, -r * 0.25, r * 0.05, 0, 0, r * 0.72);
+        lid.addColorStop(0, lidLight);
+        lid.addColorStop(0.6, lidColor);
+        lid.addColorStop(1, lidDark);
+        ctx.fillStyle = lid;
+        ctx.beginPath();
+        ctx.arc(0, 0, r * 0.72, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.25)';
+        ctx.lineWidth = Math.max(0.75, r * 0.04);
+        ctx.stroke();
 
-        // v130: handle casts a small shadow onto the stone top (screen-space offset)
+        ctx.rotate(stone.angle);
+
+        // Gooseneck handle: a hub bolted at the centre and a grip that runs
+        // out to one side, so the spin is easy to read.
+        const gripLen = r * 0.66;
+        const gripW = Math.max(2, r * 0.22);
+        const hubR = Math.max(1.5, r * 0.2);
+
+        // Handle shadow on the lid (screen-space offset, converted to this frame)
         {
-            const hs = Math.max(1, r * 0.07);
+            const hs = Math.max(1, r * 0.08);
             const a = -stone.angle;
             const lx = hs * Math.cos(a) - hs * 1.2 * Math.sin(a);
             const ly = hs * Math.sin(a) + hs * 1.2 * Math.cos(a);
-            ctx.strokeStyle = 'rgba(0, 0, 0, 0.28)';
-            ctx.lineWidth = handleW;
+            ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
+            ctx.lineWidth = gripW;
             ctx.lineCap = 'round';
             ctx.beginPath();
-            ctx.moveTo(-handleLen * 0.5 + lx, ly);
-            ctx.lineTo(handleLen * 0.5 + lx, ly);
+            ctx.moveTo(-r * 0.12 + lx, ly);
+            ctx.lineTo(gripLen + lx, ly);
             ctx.stroke();
         }
 
-        // Handle bar
-        ctx.strokeStyle = '#555';
-        ctx.lineWidth = handleW;
+        // Neck + grip
+        ctx.strokeStyle = handleColor;
         ctx.lineCap = 'round';
+        ctx.lineWidth = gripW * 0.7;
         ctx.beginPath();
-        ctx.moveTo(-handleLen * 0.5, 0);
-        ctx.lineTo(handleLen * 0.5, 0);
+        ctx.moveTo(-r * 0.12, 0);
+        ctx.lineTo(gripLen * 0.45, 0);
+        ctx.stroke();
+        ctx.lineWidth = gripW;
+        ctx.beginPath();
+        ctx.moveTo(gripLen * 0.35, 0);
+        ctx.lineTo(gripLen, 0);
         ctx.stroke();
 
-        // Handle highlight
-        ctx.strokeStyle = '#888';
-        ctx.lineWidth = handleW * 0.4;
+        // Grip highlight
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+        ctx.lineWidth = Math.max(0.75, gripW * 0.25);
         ctx.beginPath();
-        ctx.moveTo(-handleLen * 0.4, 0);
-        ctx.lineTo(handleLen * 0.4, 0);
+        ctx.moveTo(gripLen * 0.4, -gripW * 0.18);
+        ctx.lineTo(gripLen * 0.95, -gripW * 0.18);
         ctx.stroke();
 
-        // Grip dot on one side to show rotation clearly
-        ctx.fillStyle = '#333';
+        // Hub bolt
+        ctx.fillStyle = '#3a3d42';
         ctx.beginPath();
-        ctx.arc(handleLen * 0.4, 0, handleW * 0.5, 0, Math.PI * 2);
+        ctx.arc(0, 0, hubR, 0, Math.PI * 2);
         ctx.fill();
-
-        // Direction indicator line (like the stripe on a curling stone handle)
-        ctx.strokeStyle = 'rgba(255,255,255,0.4)';
-        ctx.lineWidth = Math.max(1, r * 0.04);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
         ctx.beginPath();
-        ctx.moveTo(0, -r * 0.3);
-        ctx.lineTo(0, -r * 0.6);
-        ctx.stroke();
-
-        // Stone edge highlight
-        ctx.strokeStyle = 'rgba(255,255,255,0.25)';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.arc(0, 0, r - 1, 0, Math.PI * 2);
-        ctx.stroke();
+        ctx.arc(-hubR * 0.3, -hubR * 0.3, hubR * 0.35, 0, Math.PI * 2);
+        ctx.fill();
 
         ctx.restore();
 
@@ -3036,9 +3049,9 @@
             const isRed = teamIdx === 0;
             const teamStones = isRed ? redStones : yellowStones;
             const thrown = isRed ? gameState.redThrown : gameState.yellowThrown;
-            const baseColor = isRed ? '#e53935' : '#fdd835';
-            const darkColor = isRed ? '#b71c1c' : '#f9a825';
-            const lightColor = isRed ? '#ef5350' : '#ffee58';
+            const baseColor = isRed ? '#d8343f' : '#f6c624';
+            const darkColor = isRed ? '#9b1d27' : '#c9960f';
+            const lightColor = isRed ? '#f0626b' : '#ffe37a';
 
             // World x anchor: red on left side, yellow on right side
             const anchorX = isRed
@@ -3073,22 +3086,24 @@
                 drawStoneShadow(r, 0);
                 ctx.restore();
 
-                // Body gradient
-                const grad = ctx.createRadialGradient(cx - r * 0.2, cy - r * 0.2, r * 0.1, cx, cy, r);
+                // v131: granite body + team lid, matching stones in play
+                const granite = ctx.createRadialGradient(cx - r * 0.35, cy - r * 0.35, r * 0.1, cx, cy, r);
+                granite.addColorStop(0, '#b9bcc1');
+                granite.addColorStop(0.55, '#878a90');
+                granite.addColorStop(1, '#55585e');
+                ctx.fillStyle = granite;
+                ctx.beginPath();
+                ctx.arc(cx, cy, r, 0, Math.PI * 2);
+                ctx.fill();
+
+                const grad = ctx.createRadialGradient(cx - r * 0.25, cy - r * 0.25, r * 0.05, cx, cy, r * 0.72);
                 grad.addColorStop(0, lightColor);
                 grad.addColorStop(0.6, baseColor);
                 grad.addColorStop(1, darkColor);
                 ctx.fillStyle = grad;
                 ctx.beginPath();
-                ctx.arc(cx, cy, r, 0, Math.PI * 2);
+                ctx.arc(cx, cy, r * 0.72, 0, Math.PI * 2);
                 ctx.fill();
-
-                // Edge highlight
-                ctx.strokeStyle = 'rgba(255,255,255,0.3)';
-                ctx.lineWidth = Math.max(0.5, r * 0.06);
-                ctx.beginPath();
-                ctx.arc(cx, cy, r - 0.5, 0, Math.PI * 2);
-                ctx.stroke();
 
                 ctx.restore();
             }
@@ -4423,14 +4438,50 @@
         }
 
         const step = tutorialSteps[n];
-        overlay.style.display = 'flex';
+        overlay.style.display = 'block';
         text.textContent = step.text;
-        counter.textContent = (n + 1) + ' / ' + tutorialSteps.length;
-        nextBtn.textContent = n === tutorialSteps.length - 1 ? 'Got it!' : 'Next';
+        // v131: progress as stone pips instead of "1 / 5"
+        counter.innerHTML = tutorialSteps.map((_, i) =>
+            '<span class="tutorial-pip' + (i <= n ? ' done' : '') + '"></span>').join('');
+        nextBtn.textContent = n === tutorialSteps.length - 1 ? "Let's play" : 'Next \u2192';
 
         const target = document.getElementById(step.target);
         if (target) target.classList.add('tutorial-highlight');
+        positionTutorialBox(target);
     }
+
+    // v131: the coach card sits beside the control it explains (left of the
+    // control panel on wide screens, above/below it on phones) instead of a
+    // dimmed pop-up in the middle of the screen.
+    function positionTutorialBox(target) {
+        const box = document.getElementById('tutorial-box');
+        box.style.left = box.style.top = box.style.right = box.style.bottom = '';
+        box.classList.remove('arrow-right', 'arrow-down', 'arrow-up');
+        if (!target) { box.classList.add('centered'); return; }
+        box.classList.remove('centered');
+        const t = target.getBoundingClientRect();
+        const bw = box.offsetWidth, bh = box.offsetHeight, m = 14;
+        const vw = window.innerWidth, vh = window.innerHeight;
+        if (t.left - bw - m > 8) {
+            box.style.left = (t.left - bw - m) + 'px';
+            box.style.top = Math.min(vh - bh - 8, Math.max(8, t.top + t.height / 2 - bh / 2)) + 'px';
+            box.classList.add('arrow-right');
+        } else if (t.top - bh - m > 8) {
+            box.style.left = Math.min(vw - bw - 8, Math.max(8, t.left + t.width / 2 - bw / 2)) + 'px';
+            box.style.top = (t.top - bh - m) + 'px';
+            box.classList.add('arrow-down');
+        } else {
+            box.style.left = Math.min(vw - bw - 8, Math.max(8, t.left + t.width / 2 - bw / 2)) + 'px';
+            box.style.top = Math.min(vh - bh - 8, t.bottom + m) + 'px';
+            box.classList.add('arrow-up');
+        }
+    }
+    window.addEventListener('resize', () => {
+        const overlay = document.getElementById('tutorial-overlay');
+        if (overlay && overlay.style.display !== 'none' && tutorialStep < tutorialSteps.length) {
+            positionTutorialBox(document.getElementById(tutorialSteps[tutorialStep].target));
+        }
+    });
 
     document.getElementById('tutorial-next').addEventListener('click', () => {
         tutorialStep++;
