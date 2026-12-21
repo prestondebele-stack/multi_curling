@@ -1,5 +1,5 @@
 // Service Worker for Online Curling PWA
-const CACHE_NAME = 'curling-v129b';
+const CACHE_NAME = 'curling-v130';
 const ASSETS = [
     './',
     './index.html',
@@ -11,6 +11,8 @@ const ASSETS = [
     './game.js',
     './olympic-rings.svg',
     './logo.png',
+    './icon-192.png',
+    './badge-72.png',
     './manifest.json'
 ];
 
@@ -98,54 +100,69 @@ self.addEventListener('fetch', (event) => {
     );
 });
 
-// Push notification: only skip if a game tab is actively focused and visible
+// Push notification. v130: the server only pushes when the player is NOT
+// looking at the game, so always show it (skipping when a tab is focused
+// could swallow a turn alert on desktop where "focused" lingers).
 self.addEventListener('push', (event) => {
-    const data = event.data ? event.data.json() : {};
+    let data = {};
+    try { data = event.data ? event.data.json() : {}; } catch (_) { data = { body: event.data && event.data.text() }; }
     const title = data.title || "It's your turn!";
     const body = data.body || 'Your opponent has thrown. Time to deliver your stone!';
     const gameCode = data.gameCode || '';
 
-    event.waitUntil(
-        self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
-            // Only skip if the user is actively looking at the game tab
-            const hasFocusedAndVisible = clients.some((c) => c.focused && c.visibilityState === 'visible');
-            if (hasFocusedAndVisible) return;
-
-            return self.registration.showNotification(title, {
-                body,
-                icon: './olympic-rings.svg',
-                badge: './olympic-rings.svg',
-                // Per-game tag so multiple games get separate notifications
-                tag: gameCode ? `turn-${gameCode}` : 'turn-notification',
-                renotify: true,
-                vibrate: [200, 100, 200],
-                data: { gameCode }, // Pass to click handler
-                actions: gameCode ? [{ action: 'play', title: 'Play Now' }] : [],
-            });
-        })
-    );
+    event.waitUntil((async () => {
+        const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        // If the player is literally looking at THIS game, just nudge the page
+        const visible = clients.find((c) => c.visibilityState === 'visible' && c.focused);
+        if (visible && data.kind === 'turn') {
+            visible.postMessage({ type: 'open_game', gameCode });
+            return;
+        }
+        if (self.navigator && 'setAppBadge' in self.navigator && data.kind === 'turn') {
+            try { await self.navigator.setAppBadge(); } catch (_) { }
+        }
+        await self.registration.showNotification(title, {
+            body,
+            icon: './icon-192.png',
+            badge: './badge-72.png',
+            // One notification per game; a newer turn replaces the older one
+            tag: gameCode ? `game-${gameCode}` : 'curling',
+            renotify: true,
+            requireInteraction: false,
+            vibrate: [200, 100, 200],
+            timestamp: Date.now(),
+            data: { gameCode },
+            actions: gameCode ? [{ action: 'play', title: 'Play now' }] : [],
+        });
+    })());
 });
 
-// Notification click: deep-link to the specific game
+// Notification click: focus an open game window and switch it to this game
+// (no full reload), or open the app deep-linked to the game.
 self.addEventListener('notificationclick', (event) => {
     event.notification.close();
     const gameCode = event.notification.data?.gameCode || '';
     const targetUrl = gameCode ? `./?game=${gameCode}` : './';
 
-    event.waitUntil(
-        self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
-            // Try to focus an existing game tab and navigate it
-            for (const client of clients) {
-                if (client.url && client.focus) {
-                    // Navigate to the game if we have a code
-                    if (gameCode && client.navigate) {
-                        return client.navigate(targetUrl).then((c) => c.focus());
-                    }
-                    return client.focus();
-                }
-            }
-            // No existing tab — open the game
-            return self.clients.openWindow(targetUrl);
-        })
-    );
+    event.waitUntil((async () => {
+        if (self.navigator && 'clearAppBadge' in self.navigator) {
+            try { await self.navigator.clearAppBadge(); } catch (_) { }
+        }
+        const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        const client = clients.find((c) => 'focus' in c);
+        if (client) {
+            await client.focus();
+            if (gameCode) client.postMessage({ type: 'open_game', gameCode });
+            return;
+        }
+        await self.clients.openWindow(targetUrl);
+    })());
+});
+
+// Browser rotated the push subscription — tell open pages to re-register it.
+self.addEventListener('pushsubscriptionchange', (event) => {
+    event.waitUntil((async () => {
+        const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        clients.forEach((c) => c.postMessage({ type: 'push_resubscribe' }));
+    })());
 });

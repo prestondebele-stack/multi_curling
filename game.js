@@ -136,7 +136,10 @@
         _lastThrowData: null,           // full throw data for Best Shot submission
         isReplaying: false,             // true during replay animation
         _nextTurnScheduled: false,      // guard: prevents double nextTurn() calls
-        _awaitingConnectionVerify: false, // true while waiting for pong after tab refocus
+        isAsync: false,                 // My Games (async) vs live game — UI only; server owns state
+        _lastSeq: -1,                   // v130: last applied server state version
+        _lastEpoch: null,               // v130: server boot id (seq resets if server restarted)
+        _turnNotifiedKey: null,         // v130: ding/flash once per turn, not on every refresh
         _opponentThrowPending: false,   // true while waiting for opponent's throw to settle
         _myThrowInFlight: false,        // v115b: true while my own throw is in flight (for sweep)
         // Legacy fields kept for local/bot mode
@@ -394,6 +397,7 @@
     // --------------------------------------------------------
     const PushSetup = (() => {
         let vapidKey = null;
+        let wantPrompt = false; // user tapped "Turn alerts" — prompt once key arrives
 
         function urlBase64ToUint8Array(base64String) {
             const padding = '='.repeat((4 - base64String.length % 4) % 4);
@@ -406,43 +410,117 @@
             return outputArray;
         }
 
+        function supported() {
+            return ('serviceWorker' in navigator) && ('PushManager' in window) && ('Notification' in window);
+        }
+
+        // iOS only delivers web push to an installed (Home Screen) web app
+        function isIOS() {
+            return /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+                (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+        }
+        function isStandalone() {
+            return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+        }
+
+        function updateButtons() {
+            const perm = supported() ? Notification.permission : 'unsupported';
+            const signedIn = !!localStorage.getItem('curling_token');
+            document.querySelectorAll('.turn-alerts-btn').forEach(btn => {
+                btn.style.display = signedIn ? '' : 'none';
+                btn.classList.toggle('enabled', perm === 'granted');
+                if (perm === 'granted') btn.textContent = '\u{1F514} Turn alerts on';
+                else if (perm === 'denied') btn.textContent = '\u{1F515} Alerts blocked';
+                else btn.textContent = '\u{1F514} Turn on turn alerts';
+            });
+        }
+
         async function subscribe() {
-            if (!vapidKey) return;
-            if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
-
+            if (!vapidKey || !supported()) return;
             try {
-                const permission = await Notification.requestPermission();
-                if (permission !== 'granted') return;
-
-                const registration = await navigator.serviceWorker.ready;
-                const existing = await registration.pushManager.getSubscription();
-                if (existing) {
-                    // Already subscribed — send to server in case it's new
-                    CurlingNetwork.sendPushSubscribe(existing.toJSON());
-                    return;
+                if (Notification.permission !== 'granted') {
+                    if (!wantPrompt) return;
+                    const permission = await Notification.requestPermission();
+                    updateButtons();
+                    if (permission !== 'granted') return;
                 }
-
-                const subscription = await registration.pushManager.subscribe({
-                    userVisibleOnly: true,
-                    applicationServerKey: urlBase64ToUint8Array(vapidKey),
-                });
-                CurlingNetwork.sendPushSubscribe(subscription.toJSON());
+                const registration = await navigator.serviceWorker.ready;
+                let sub = await registration.pushManager.getSubscription();
+                if (!sub) {
+                    sub = await registration.pushManager.subscribe({
+                        userVisibleOnly: true,
+                        applicationServerKey: urlBase64ToUint8Array(vapidKey),
+                    });
+                }
+                CurlingNetwork.sendPushSubscribe(sub.toJSON());
+                localStorage.setItem('curling_push_ok', '1');
             } catch (err) {
                 console.warn('Push subscription failed:', err);
+            } finally {
+                wantPrompt = false;
+                updateButtons();
             }
         }
 
+        // Tap handler for every "Turn alerts" button
+        function onAlertsTap() {
+            if (!supported()) {
+                if (isIOS() && !isStandalone()) {
+                    alert('To get turn alerts on iPhone/iPad: tap Share \u2192 "Add to Home Screen", then open Curling from your Home Screen and turn alerts on there.');
+                } else {
+                    alert('This browser does not support notifications.');
+                }
+                return;
+            }
+            if (Notification.permission === 'denied') {
+                alert('Notifications are blocked for this site. Allow them in your browser/site settings to get turn alerts.');
+                return;
+            }
+            wantPrompt = true;
+            if (vapidKey) subscribe(); else CurlingNetwork.sendGetVapidKey();
+        }
+
+        document.addEventListener('click', (e) => {
+            const btn = e.target.closest && e.target.closest('.turn-alerts-btn');
+            if (btn) { e.preventDefault(); onAlertsTap(); }
+        });
+
         return {
-            setup() {
-                // Request VAPID key from server — subscription happens in onVapidKey callback
-                CurlingNetwork.sendGetVapidKey();
+            // After login: refresh our subscription silently if already allowed
+            init() {
+                updateButtons();
+                if (supported() && Notification.permission === 'granted') CurlingNetwork.sendGetVapidKey();
             },
+            setup() { this.init(); },
             onVapidKey(key) {
                 vapidKey = key;
                 subscribe();
             },
+            updateButtons,
         };
     })();
+
+    // v130: Service worker → page messages (notification tapped while app is open)
+    if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.addEventListener('message', (event) => {
+            const msg = event.data || {};
+            if (msg.type === 'push_resubscribe') {
+                PushSetup.init();
+                return;
+            }
+            if (msg.type === 'open_game' && msg.gameCode) {
+                const code = String(msg.gameCode).toUpperCase();
+                if (gameState.onlineMode && gameState.roomCode === code) {
+                    CurlingNetwork.requestState();
+                } else if (CurlingNetwork.isConnected()) {
+                    CurlingNetwork.sendResumeGame(code);
+                } else {
+                    _pendingResumeCode = code;
+                    CurlingNetwork.verifyConnection();
+                }
+            }
+        });
+    }
 
     // --------------------------------------------------------
     // BOT HELPERS
@@ -460,28 +538,228 @@
     }
 
     // Set up throw controls based on whose turn it is.
-    // Called after reconnect, visibility change, authoritative state, etc.
-    // v101: Removed CONNECTING... gating — the Welcome Back popup is the gate now.
+    // v130: Online — THROW is enabled only when it's really our turn, nothing is
+    // in flight, and the socket is up. No more "verify" gate that could stick.
     function setupTurnControls() {
         const throwBtn = document.getElementById('throw-btn');
-        if (isMyTurn()) {
-            enableControlsForHuman();
-            throwBtn.style.display = '';
-            throwBtn.disabled = false;
-            throwBtn.textContent = 'THROW';
-            throwBtn.classList.remove('connecting');
-            TabNotify.notify();
-
-            if (gameState.lastOpponentShot) {
-                showReplayButton();
+        if (gameState.onlineMode) {
+            const canThrow = isMyTurn() && gameState.phase === 'aiming'
+                && !gameState._myThrowInFlight && !gameState._opponentThrowPending;
+            if (canThrow) {
+                const connected = CurlingNetwork.isConnected();
+                enableControlsForHuman();
+                throwBtn.style.display = '';
+                throwBtn.disabled = !connected;
+                throwBtn.textContent = connected ? 'THROW' : 'RECONNECTING...';
+                throwBtn.classList.toggle('connecting', !connected);
+                const key = gameState._lastEpoch + ':' + gameState._lastSeq;
+                if (gameState._turnNotifiedKey !== key) {
+                    gameState._turnNotifiedKey = key;
+                    TabNotify.notify();
+                }
+                if (gameState.lastOpponentShot) showReplayButton();
+            } else {
+                disableControlsForBot();
+                throwBtn.disabled = true;
+                throwBtn.textContent = 'THROW';
+                throwBtn.classList.remove('connecting');
             }
+            return;
+        }
+        disableControlsForBot();
+        throwBtn.disabled = true;
+        throwBtn.textContent = 'THROW';
+        throwBtn.classList.remove('connecting');
+    }
+
+    // ============================================================
+    // v130: AUTHORITATIVE SNAPSHOT — the single way online state is applied
+    // ============================================================
+    function applyServerSnapshot(snap, opts) {
+        if (!snap) return false;
+        opts = opts || {};
+        const sameEpoch = !!snap.epoch && snap.epoch === gameState._lastEpoch;
+        if (!opts.force && sameEpoch && typeof snap.seq === 'number' && snap.seq < gameState._lastSeq) {
+            console.log('[SNAPSHOT] ignoring stale seq ' + snap.seq + ' < ' + gameState._lastSeq);
+            return false;
+        }
+
+        // A replay must never be "restored" over fresh server state
+        if (gameState.isReplaying && gameState._replayRestore) gameState._replayRestore();
+        if (gameState._autoReplayTimeout) {
+            clearTimeout(gameState._autoReplayTimeout);
+            gameState._autoReplayTimeout = null;
+        }
+
+        if (typeof snap.seq === 'number') gameState._lastSeq = snap.seq;
+        if (snap.epoch) gameState._lastEpoch = snap.epoch;
+
+        const src = snap.throwInProgress && Array.isArray(snap.liveStones) ? snap.liveStones : (snap.settledStones || []);
+        gameState.stones = src.map(s => {
+            const st = createStone(s.team, s.x, s.y, 0, 0, 0);
+            st.active = s.active !== false;
+            st.moving = !!s.moving;
+            st.angle = s.angle || 0;
+            return st;
+        });
+        if (snap.currentTeam) gameState.currentTeam = snap.currentTeam;
+        gameState.redThrown = snap.redThrown || 0;
+        gameState.yellowThrown = snap.yellowThrown || 0;
+        gameState.currentEnd = snap.currentEnd || 1;
+        if (snap.totalEnds) gameState.totalEnds = snap.totalEnds;
+        gameState.redScore = snap.redScore || 0;
+        gameState.yellowScore = snap.yellowScore || 0;
+        gameState.hammer = snap.hammer || TEAMS.YELLOW;
+        gameState.endScores = snap.endScores || [];
+        if (snap.mode) gameState.isAsync = snap.mode === 'async';
+        if (typeof snap.opponentOnline === 'boolean') gameState.opponentConnected = snap.opponentOnline;
+
+        if (snap.lastThrowParams && snap.lastPreThrowStones) {
+            gameState.lastOpponentShot = { ...snap.lastThrowParams };
+            gameState.lastOpponentShot.sweepLevel = snap.lastThrowParams.sweepLevel || 'none';
+            gameState.lastOpponentShotStones = snap.lastPreThrowStones.map(s => ({
+                team: s.team, x: s.x, y: s.y, vx: 0, vy: 0, omega: 0, active: true, moving: false,
+            }));
+            gameState._lastShotThrower = snap.lastThrowerTeam || null;
         } else {
-            disableControlsForBot();
-            throwBtn.disabled = true;
-            throwBtn.textContent = 'THROW';
-            throwBtn.classList.remove('connecting');
+            gameState.lastOpponentShot = null;
+            gameState.lastOpponentShotStones = null;
+        }
+
+        // Reset all transient delivery state
+        physicsAccumulator = 0;
+        stoneTrail = [];
+        gameState.deliveredStone = null;
+        gameState.isSweeping = false;
+        gameState.sweepLevel = 'none';
+        gameState._opponentThrowPending = false;
+        gameState._myThrowInFlight = false;
+        gameState._nextTurnScheduled = false;
+        const sweepBtn = document.getElementById('sweep-toggle-btn');
+        sweepBtn.style.display = 'none';
+        sweepBtn.classList.remove('sweeping', 'opponent-sweeping');
+        hideDisconnectOverlay();
+        updateModeUI();
+        updateScoreboardNames();
+
+        if (snap.phase === 'finished') {
+            gameState.phase = 'gameover';
+            VIEW.followStone = false;
+            updateUI();
+            if (document.getElementById('game-over-screen').style.display !== 'flex') showGameOver();
+            return true;
+        }
+        if (document.getElementById('game-over-screen').style.display === 'flex') {
+            document.getElementById('game-over-screen').style.display = 'none';
+        }
+
+        if (snap.throwInProgress) {
+            gameState.phase = 'delivering';
+            const last = gameState.stones[gameState.stones.length - 1];
+            if (last && last.moving) {
+                gameState.deliveredStone = last;
+                VIEW.followStone = true;
+            }
+            if (snap.currentTeam === gameState.myTeam) {
+                gameState._myThrowInFlight = true;
+                sweepBtn.style.display = 'block';
+                sweepBtn.textContent = 'HOLD TO SWEEP';
+            } else {
+                gameState._opponentThrowPending = true;
+            }
+            updateUI();
+            setupTurnControls();
+            return true;
+        }
+
+        VIEW.followStone = false;
+        gameState.phase = 'aiming';
+        updateUI();
+        setupTurnControls();
+        const endSummaryOpen = document.getElementById('end-summary-overlay').style.display !== 'none';
+        if (gameState.lastOpponentShot && !endSummaryOpen && !opts.endComplete) showReplayButton();
+        else hideReplayButton();
+        return true;
+    }
+
+    // Live vs My Games presentation (server decides the mode)
+    function updateModeUI() {
+        const backBtn = document.getElementById('back-to-games-btn');
+        if (backBtn) {
+            const signedIn = !!localStorage.getItem('curling_token');
+            backBtn.style.display = gameState.onlineMode && (gameState.isAsync || signedIn) ? '' : 'none';
         }
     }
+
+    // Small status pill: "Reconnecting…" / "Synced"
+    const ConnStatus = (() => {
+        let el = null;
+        let hideTimer = null;
+        function ensure() {
+            if (el) return el;
+            el = document.createElement('div');
+            el.id = 'conn-status';
+            el.setAttribute('role', 'status');
+            el.setAttribute('aria-live', 'polite');
+            document.body.appendChild(el);
+            return el;
+        }
+        return {
+            show(text, autoHideMs) {
+                const e = ensure();
+                e.textContent = text;
+                e.className = 'visible pending';
+                if (hideTimer) clearTimeout(hideTimer);
+                hideTimer = autoHideMs ? setTimeout(() => { e.className = ''; }, autoHideMs) : null;
+            },
+            ok(text) {
+                const e = ensure();
+                if (hideTimer) clearTimeout(hideTimer);
+                if (!e.classList.contains('visible') && !text) return;
+                e.textContent = text || 'Synced \u2713';
+                e.className = 'visible ok';
+                hideTimer = setTimeout(() => { e.className = ''; }, 1400);
+            },
+        };
+    })();
+
+    // In-game toast (lobby toasts live in the lobby container)
+    function showGameToast(message, ms) {
+        let container = document.getElementById('game-toast-container');
+        if (!container) {
+            container = document.createElement('div');
+            container.id = 'game-toast-container';
+            document.body.appendChild(container);
+        }
+        const toast = document.createElement('div');
+        toast.className = 'game-toast';
+        toast.textContent = message;
+        container.appendChild(toast);
+        setTimeout(() => { toast.remove(); }, ms || 3500);
+    }
+
+    // "This game is open on another device" prompt
+    const SeatTaken = (() => {
+        let el = null;
+        function ensure() {
+            if (el) return el;
+            el = document.createElement('div');
+            el.id = 'seat-taken-overlay';
+            el.innerHTML = '<div class="seat-taken-content"><p>This game is open on another device or tab.</p>' +
+                '<button id="seat-taken-play-here" class="lobby-btn">Play here</button></div>';
+            document.body.appendChild(el);
+            el.querySelector('#seat-taken-play-here').addEventListener('click', () => {
+                el.style.display = 'none';
+                ConnStatus.show('Syncing…', 4000);
+                CurlingNetwork.rejoin();
+            });
+            return el;
+        }
+        return {
+            show() { ensure().style.display = 'flex'; },
+            hide() { if (el) el.style.display = 'none'; },
+        };
+    })();
 
     function triggerBotTurn() {
         if (!isBotTurn()) return;
@@ -681,12 +959,15 @@
         // v113: Online mode — send throw to server, server runs physics
         // Sweep is controlled by the NON-throwing player, not the thrower
         if (gameState.onlineMode) {
+            // v130: throwId makes a resend after a flaky connection idempotent
+            const throwId = 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
             const sent = CurlingNetwork.sendThrow({
                 aim: aimDeg,
                 weight: weightPct,
                 spinDir,
                 spinAmount,
                 sweepLevel: 'none',
+                throwId,
             });
             if (!sent) {
                 console.error('[DELIVER] sendThrow failed — WS dead');
@@ -694,7 +975,8 @@
                 throwBtn.disabled = true;
                 throwBtn.textContent = 'RECONNECTING...';
                 throwBtn.classList.add('connecting');
-                gameState._awaitingConnectionVerify = true;
+                ConnStatus.show('Reconnecting…');
+                CurlingNetwork.verifyConnection();
                 return;
             }
 
@@ -820,7 +1102,6 @@
         gameState.phase = 'aiming';
         gameState.deliveredStone = null;
         gameState._nextTurnScheduled = false;
-        gameState._awaitingConnectionVerify = false;
         gameState._opponentThrowPending = false;
         gameState._myThrowInFlight = false;
 
@@ -880,6 +1161,14 @@
     // Continue button dismisses the end summary and sets up next turn
     document.getElementById('end-summary-continue').addEventListener('click', () => {
         document.getElementById('end-summary-overlay').style.display = 'none';
+        if (gameState.onlineMode) {
+            // A throw may already be underway (opponent didn't wait for us)
+            if (gameState._opponentThrowPending || gameState._myThrowInFlight) return;
+            gameState.phase = 'aiming';
+            updateUI();
+            setupTurnControls();
+            return;
+        }
         gameState.phase = 'aiming';
         updateUI();
         setupTurnControls();
@@ -1017,18 +1306,12 @@
     function checkOpponentThrowPendingTimeout(dt) {
         if ((gameState._opponentThrowPending || gameState._myThrowInFlight) && !document.hidden) {
             _throwPendingTimer += dt;
-            if (_throwPendingTimer > 10.0) {
+            if (_throwPendingTimer > 12.0) {
+                // v130: Don't guess — ask the server. A long throw just stays "delivering";
+                // a missed result gets fixed by the snapshot.
                 _throwPendingTimer = 0;
-                console.log('[SAFETY] throw pending stuck for 10s — forcing recovery');
-                gameState._opponentThrowPending = false;
-                gameState._myThrowInFlight = false;
-                gameState.phase = 'aiming';
-                updateUI();
-                // Send a ping to get the server's authoritative currentTeam
-                // The pong will trigger onConnectionVerified which syncs state
-                gameState._awaitingConnectionVerify = true;
-                CurlingNetwork.sendPing();
-                setupTurnControls();
+                console.log('[SAFETY] throw pending for 12s — requesting server state');
+                if (!CurlingNetwork.requestState()) CurlingNetwork.verifyConnection();
             }
         } else {
             _throwPendingTimer = 0;
@@ -1073,7 +1356,7 @@
             + ' st=' + active
             + ' wkr=' + gameState._workerActive
             + ' opp=' + gameState._opponentThrowPending
-            + ' vfy=' + gameState._awaitingConnectionVerify
+            + ' seq=' + gameState._lastSeq
             + ' hid=' + document.hidden
             + ' ws=' + CurlingNetwork.isConnected()
         );
@@ -1527,11 +1810,75 @@
         const hackW = toCanvasLen(0.15);
         const hackH = toCanvasLen(0.3);
 
+        // v130: soft drop shadow so the hacks sit on the ice instead of floating
+        const sh = Math.max(1, toCanvasLen(0.02));
+        ctx.fillStyle = 'rgba(10, 20, 35, 0.22)';
+        ctx.fillRect(cx - toCanvasLen(0.12) - hackW + sh, hackY - hackH / 2 + sh, hackW, hackH);
+        ctx.fillRect(cx + toCanvasLen(0.12) + sh, hackY - hackH / 2 + sh, hackW, hackH);
+
         ctx.fillStyle = '#333';
         // Left hack
         ctx.fillRect(cx - toCanvasLen(0.12) - hackW, hackY - hackH / 2, hackW, hackH);
         // Right hack
         ctx.fillRect(cx + toCanvasLen(0.12), hackY - hackH / 2, hackW, hackH);
+    }
+
+    // --------------------------------------------------------
+    // v130: STONE SHADOWS
+    // Light comes from the upper-left of the screen, so every shadow falls
+    // down-right in SCREEN space — it no longer spins around with the stone.
+    // Two layers: a soft ambient drop shadow (pre-rendered sprite, cheap on
+    // phones) and a tight contact shadow where granite meets the ice.
+    // Moving stones cast a slightly longer, softer shadow.
+    // --------------------------------------------------------
+    const _shadowSprites = new Map();
+    function getShadowSprite(r) {
+        const key = Math.max(2, Math.round(r * 2)); // half-pixel buckets
+        let spr = _shadowSprites.get(key);
+        if (spr) return spr;
+        const R = key / 2;
+        const blur = R * 0.5;
+        const size = Math.ceil((R + blur) * 2 + 4);
+        const c = document.createElement('canvas');
+        c.width = size;
+        c.height = size;
+        const g = c.getContext('2d');
+        const mid = size / 2;
+        const grad = g.createRadialGradient(mid, mid, R * 0.5, mid, mid, R + blur);
+        grad.addColorStop(0, 'rgba(12, 22, 40, 0.42)');
+        grad.addColorStop(0.5, 'rgba(12, 22, 40, 0.26)');
+        grad.addColorStop(0.8, 'rgba(12, 22, 40, 0.09)');
+        grad.addColorStop(1, 'rgba(12, 22, 40, 0)');
+        g.fillStyle = grad;
+        g.beginPath();
+        g.arc(mid, mid, R + blur, 0, Math.PI * 2);
+        g.fill();
+        spr = { canvas: c, half: size / 2 };
+        if (_shadowSprites.size > 48) _shadowSprites.clear(); // resize churn guard
+        _shadowSprites.set(key, spr);
+        return spr;
+    }
+
+    // Draw at the stone's centre in screen space (call BEFORE rotating).
+    function drawStoneShadow(r, speed) {
+        const lift = Math.min(1, (speed || 0) / 2.5); // 0 = resting, 1 = fast
+        const off = r * (0.14 + 0.12 * lift);
+        const spr = getShadowSprite(r * (1 + 0.08 * lift));
+        const prevAlpha = ctx.globalAlpha;
+        ctx.globalAlpha = prevAlpha * (1 - 0.3 * lift);
+        ctx.drawImage(spr.canvas, off - spr.half, off * 1.2 - spr.half);
+        ctx.globalAlpha = prevAlpha;
+
+        // Contact shadow — fades as the stone gets moving (less "planted")
+        const contact = 0.26 * (1 - 0.5 * lift);
+        const cg = ctx.createRadialGradient(r * 0.06, r * 0.08, r * 0.8, r * 0.06, r * 0.08, r * 1.09);
+        cg.addColorStop(0, 'rgba(0, 0, 0, 0)');
+        cg.addColorStop(0.55, 'rgba(0, 0, 0, ' + contact.toFixed(3) + ')');
+        cg.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = cg;
+        ctx.beginPath();
+        ctx.arc(r * 0.06, r * 0.08, r * 1.09, 0, Math.PI * 2);
+        ctx.fill();
     }
 
     function drawStone(stone) {
@@ -1563,14 +1910,12 @@
 
         ctx.translate(cx, cy);
         if (settleScale !== 1.0) ctx.scale(settleScale, settleScale);
-        ctx.rotate(stone.angle);
 
-        // Stone body shadow (scaled with stone size)
-        const shadowOff = Math.max(2, r * 0.12);
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.18)';
-        ctx.beginPath();
-        ctx.arc(shadowOff, shadowOff, r + 1, 0, Math.PI * 2);
-        ctx.fill();
+        // v130: shadow in screen space (before rotation) so it doesn't orbit
+        const stoneSpeed = stone.moving ? (Math.hypot(stone.vx || 0, stone.vy || 0) || 1.2) : 0;
+        drawStoneShadow(r, stoneSpeed);
+
+        ctx.rotate(stone.angle);
 
         // Stone body
         const bodyColor = stone.team === TEAMS.RED ? '#e53935' : '#fdd835';
@@ -1598,6 +1943,21 @@
         // Handle - curved goose-neck shape so rotation is clearly visible
         const handleLen = r * 0.75;
         const handleW = Math.max(2, r * 0.16);
+
+        // v130: handle casts a small shadow onto the stone top (screen-space offset)
+        {
+            const hs = Math.max(1, r * 0.07);
+            const a = -stone.angle;
+            const lx = hs * Math.cos(a) - hs * 1.2 * Math.sin(a);
+            const ly = hs * Math.sin(a) + hs * 1.2 * Math.cos(a);
+            ctx.strokeStyle = 'rgba(0, 0, 0, 0.28)';
+            ctx.lineWidth = handleW;
+            ctx.lineCap = 'round';
+            ctx.beginPath();
+            ctx.moveTo(-handleLen * 0.5 + lx, ly);
+            ctx.lineTo(handleLen * 0.5 + lx, ly);
+            ctx.stroke();
+        }
 
         // Handle bar
         ctx.strokeStyle = '#555';
@@ -2081,7 +2441,7 @@
         document.getElementById('skip-replay-btn').style.display = '';
 
         // Determine the team that threw
-        const replayTeam = throwerTeam || (gameState.myTeam === 'red' ? 'yellow' : 'red');
+        const replayTeam = throwerTeam || gameState._lastShotThrower || (gameState.myTeam === 'red' ? 'yellow' : 'red');
         const prevTeam = gameState.currentTeam;
         gameState.currentTeam = replayTeam;
 
@@ -2249,12 +2609,8 @@
         // v112: For online mode, server runs physics — just wait for throw_result.
         // For local/bot mode: safety net if throw is still in-flight.
         if (gameState.onlineMode) {
-            // v114c: ALWAYS ping — don't skip based on phase.
-            // If throw_result hasn't arrived yet, the pong response will include
-            // throwInProgress=true and onConnectionVerified will handle it.
-            // If throw_result already arrived, pong gives us correct currentTeam.
-            gameState._awaitingConnectionVerify = true;
-            CurlingNetwork.sendPing();
+            CurlingNetwork.verifyConnection();
+            CurlingNetwork.requestState();
         } else if ((gameState.phase === 'delivering' || gameState.phase === 'settling')
             && !gameState.isReplaying) {
             console.log('[WELCOME_BACK] Local throw still in-flight — fast-forwarding');
@@ -2274,12 +2630,6 @@
             nextTurn();
         }
 
-        // v114c: Don't clear here for online mode — let onConnectionVerified
-        // clear it after pong arrives with correct state.
-        if (!gameState.onlineMode) {
-            gameState._awaitingConnectionVerify = false;
-        }
-
         // Re-sync UI
         updateUI();
         setupTurnControls();
@@ -2287,8 +2637,9 @@
 
     document.addEventListener('visibilitychange', () => {
         if (document.hidden && gameState.onlineMode) {
-            // v112: Online mode — server runs physics. Nothing to fast-forward.
-            // When tab returns, welcome-back popup + ping will handle sync.
+            // v130: Server runs physics. Release sweep so it isn't stuck "on"
+            // while we're away; network.js tells the server we're hidden.
+            if (gameState.isSweeping) stopSweeping();
             console.log('[VISIBILITY] Screen off in online mode — server handles physics');
         } else if (document.hidden && !gameState.onlineMode) {
             // Local/bot mode: fast-forward physics synchronously before browser suspends.
@@ -2311,20 +2662,12 @@
                 nextTurn();
             }
         }
-        // v101: Screen coming back — show welcome back popup
+        // v130: Screen coming back — network.js verifies the socket (ping/pong)
+        // and onConnectionVerified pulls the authoritative snapshot. No popup,
+        // no tap required, nothing to get stuck on.
         if (!document.hidden && gameState.onlineMode) {
-            // v126d: For async games, skip popup — auto re-sync state
-            if (gameState.isAsync && gameState.roomCode) {
-                console.log('[VISIBILITY] Async game — auto-resuming room=' + gameState.roomCode);
-                const sent = CurlingNetwork.sendResumeGame(gameState.roomCode);
-                if (!sent) {
-                    // WS is dead — flag for retry after reconnect + auth
-                    console.log('[VISIBILITY] WS not open — deferring resume_game until auth');
-                    gameState._pendingAsyncResume = gameState.roomCode;
-                }
-                return;
-            }
-            showWelcomeBack();
+            ConnStatus.show('Syncing…', 4000);
+            if (CurlingNetwork.isConnected()) CurlingNetwork.requestState();
         }
     });
 
@@ -2369,7 +2712,7 @@
 
             // v114: Online mode — client-side prediction for smooth 60fps rendering.
             // Server's sync_positions corrects drift, throw_result is the final authority.
-            } else if (gameState.onlineMode) {
+            } else if (gameState.onlineMode && !gameState.isReplaying) {
                 physicsAccumulator += frameTime * gameState.simSpeed; // 3x speed to match server rate
 
                 while (physicsAccumulator >= PHYSICS_DT) {
@@ -2500,7 +2843,7 @@
 
         // Safety: periodic checks for stuck states
         if (gameState.onlineMode) {
-            checkEndOfEndStuckPeriodic(frameTime);
+            // v130: no local end-of-end "repair" online — the server owns scoring
             checkOpponentThrowPendingTimeout(frameTime);
             logStateSnapshot(timestamp); // v111
         }
@@ -2715,11 +3058,11 @@
                 ctx.save();
                 ctx.globalAlpha = 0.85;
 
-                // Shadow
-                ctx.fillStyle = 'rgba(0,0,0,0.15)';
-                ctx.beginPath();
-                ctx.arc(cx + 1, cy + 1, r, 0, Math.PI * 2);
-                ctx.fill();
+                // v130: same soft shadow as stones in play
+                ctx.save();
+                ctx.translate(cx, cy);
+                drawStoneShadow(r, 0);
+                ctx.restore();
 
                 // Body gradient
                 const grad = ctx.createRadialGradient(cx - r * 0.2, cy - r * 0.2, r * 0.1, cx, cy, r);
@@ -2801,19 +3144,22 @@
     // EVENT HANDLERS
     // --------------------------------------------------------
     document.getElementById('throw-btn').addEventListener('click', () => {
-        console.log('[THROW-BTN] Clicked! phase=' + gameState.phase + ' currentTeam=' + gameState.currentTeam + ' myTeam=' + gameState.myTeam + ' isOnlineOpponentTurn=' + isOnlineOpponentTurn() + ' awaitingVerify=' + gameState._awaitingConnectionVerify + ' redThrown=' + gameState.redThrown + ' yellowThrown=' + gameState.yellowThrown);
-        // Safety: if all 16 stones thrown, force scoring instead of allowing throw
-        if (checkEndOfEndStuck()) return;
+        console.log('[THROW-BTN] Clicked! phase=' + gameState.phase + ' currentTeam=' + gameState.currentTeam + ' myTeam=' + gameState.myTeam + ' isOnlineOpponentTurn=' + isOnlineOpponentTurn() + ' seq=' + gameState._lastSeq + ' redThrown=' + gameState.redThrown + ' yellowThrown=' + gameState.yellowThrown);
+        // Safety (local play only): if all 16 stones thrown, force scoring
+        if (!gameState.onlineMode && checkEndOfEndStuck()) return;
         if (gameState.phase === 'aiming') {
             if (isOnlineOpponentTurn()) return;
+            if (gameState.onlineMode && (gameState._myThrowInFlight || gameState._opponentThrowPending)) return;
 
-            // v93: Defense-in-depth — block throw if connection not verified or WS dead
-            if (gameState.onlineMode && (gameState._awaitingConnectionVerify || !CurlingNetwork.isConnected())) {
-                console.log('[THROW-BTN] Blocked — connection not verified or WS dead');
+            // Socket down → reconnect; the snapshot on reconnect re-enables THROW
+            if (gameState.onlineMode && !CurlingNetwork.isConnected()) {
+                console.log('[THROW-BTN] Blocked — WS not connected');
                 const throwBtn = document.getElementById('throw-btn');
                 throwBtn.disabled = true;
                 throwBtn.textContent = 'RECONNECTING...';
                 throwBtn.classList.add('connecting');
+                ConnStatus.show('Reconnecting…');
+                CurlingNetwork.verifyConnection();
                 return;
             }
 
@@ -2836,25 +3182,18 @@
         btn.classList.add('syncing');
         setTimeout(() => btn.classList.remove('syncing'), 800);
 
-        // Clear any stuck pending state
-        gameState._opponentThrowPending = false;
-        gameState._myThrowInFlight = false;
-
-        // v112: Send a ping to get authoritative state from server
-        if (CurlingNetwork.isConnected()) {
-            gameState._awaitingConnectionVerify = true;
-            CurlingNetwork.sendPing();
-            updateUI();
-            setupTurnControls();
-        } else {
-            // WS is dead — the network layer will handle reconnect
-            console.log('[SYNC] WS not connected — waiting for reconnect');
+        // v130: Pull the authoritative snapshot (forced) — fixes anything
+        gameState._forceNextSnapshot = true;
+        if (!CurlingNetwork.requestState()) {
+            ConnStatus.show('Reconnecting…');
+            CurlingNetwork.verifyConnection();
         }
     });
 
     // v123: Back to My Games button (async games)
     document.getElementById('back-to-games-btn').addEventListener('click', () => {
-        if (gameState.isAsync) {
+        // The game keeps going on the server; we'll get a push when it's our turn
+        if (gameState.onlineMode) {
             CurlingNetwork.sendLeaveCurrentGame();
         }
     });
@@ -3063,6 +3402,9 @@
         const preserveMyTeam = gameState.myTeam;
         const preserveRoomCode = gameState.roomCode;
         const preserveTotalEnds = gameState.totalEnds;
+        const preserveIsAsync = gameState.isAsync;
+        const preserveOpponentInfo = gameState.opponentInfo;
+        const preserveOpponentConnected = gameState.opponentConnected;
         gameState = {
             stones: [],
             currentTeam: TEAMS.RED,
@@ -3084,12 +3426,16 @@
             onlineMode: preserveOnlineMode,
             myTeam: preserveMyTeam,
             roomCode: preserveRoomCode,
-            opponentConnected: true,
+            isAsync: preserveOnlineMode ? !!preserveIsAsync : false,
+            opponentInfo: preserveOnlineMode ? preserveOpponentInfo : null,
+            opponentConnected: preserveOnlineMode ? preserveOpponentConnected !== false : true,
+            _lastSeq: -1,
+            _lastEpoch: null,
+            _turnNotifiedKey: null,
             lastOpponentShot: null,
             lastOpponentShotStones: null,
             isReplaying: false,
             _nextTurnScheduled: false,
-            _awaitingConnectionVerify: false,
             _opponentThrowPending: false,
             _myThrowInFlight: false,
             _preThrowSnapshot: null,
@@ -3245,8 +3591,9 @@
         const loc = window.location;
 
         // Localhost development
-        if (loc.hostname === 'localhost' || loc.hostname === '127.0.0.1' || loc.protocol === 'file:') {
-            return 'ws://localhost:3000';
+        if (loc.protocol === 'file:') return 'ws://localhost:3000';
+        if (loc.hostname === 'localhost' || loc.hostname === '127.0.0.1') {
+            return 'ws://' + loc.hostname + ':' + (loc.port || '3000');
         }
 
         // Production: derive WebSocket URL from current page host (Railway serves everything)
@@ -3396,8 +3743,8 @@
         const oppEl = myTeam === TEAMS.RED ? yellowNameEl : redNameEl;
         myEl.textContent = myLabel;
 
-        // v128: Show green/gray presence dot for async games
-        if (gameState.isAsync) {
+        // v128/v130: green/gray presence dot for every online game
+        if (oppInfo || gameState.isAsync) {
             const dotColor = gameState.opponentConnected ? '#4caf50' : '#888';
             oppEl.innerHTML = '<span class="presence-dot" style="background:' + dotColor + '"></span>' + oppLabel;
         } else {
@@ -4130,7 +4477,29 @@
     }
 
     function setupOnlineHandlers() {
-        CurlingNetwork.onGameStart(({ yourTeam, opponent, totalEnds, isAsync, roomCode, opponentOnline }) => {
+        // ============================================================
+        // v130: SNAPSHOT-DRIVEN ONLINE HANDLERS
+        // The server owns the game. Every recovery path (reconnect, tab
+        // return, sync, missed result, rejected throw) applies the server's
+        // snapshot through applyServerSnapshot(). Nothing is guessed locally.
+        // ============================================================
+        function enterOnlineGameUI() {
+            hideDisconnectOverlay();
+            dismissWelcome();
+            hideLobbyScreen();
+            document.getElementById('game-over-screen').style.display = 'none';
+            const wb = document.getElementById('welcome-back-overlay');
+            if (wb) wb.style.display = 'none';
+            SeatTaken.hide();
+            showOnlineTeamBadge();
+            updateScoreboardNames();
+            document.getElementById('chat-btn').style.display = '';
+            document.getElementById('sync-btn').style.display = '';
+            updateModeUI();
+        }
+
+        CurlingNetwork.onGameStart(({ yourTeam, opponent, totalEnds, isAsync, roomCode, opponentOnline, gameState: snap }) => {
+            const wasInThisGame = gameState.onlineMode && gameState.roomCode === roomCode && !!gameState.myTeam;
             gameState.myTeam = yourTeam;
             gameState.onlineMode = true;
             gameState.botMode = false;
@@ -4139,64 +4508,55 @@
             gameState.opponentInfo = opponent;
             gameState.opponentConnected = opponentOnline !== false; // v128
 
+            const begin = () => {
+                hideLobbyScreen();
+                resetGame();
+                if (totalEnds) gameState.totalEnds = totalEnds;
+                enterOnlineGameUI();
+                if (snap) applyServerSnapshot(snap, { force: true });
+                else { updateUI(); setupTurnControls(); }
+            };
+
+            if (wasInThisGame) { begin(); return; } // rematch: no intro panel
             // Brief "starting" panel
             showLobbyPanel('lobby-starting-panel');
             showOpponentStartInfo(opponent);
             const teamLabel = document.getElementById('your-team-label');
             teamLabel.textContent = yourTeam === 'red' ? 'Red' : 'Yellow';
             teamLabel.style.color = yourTeam === 'red' ? '#e53935' : '#fdd835';
-
-            setTimeout(() => {
-                hideLobbyScreen();
-                resetGame();
-                if (totalEnds) gameState.totalEnds = totalEnds;
-                showOnlineTeamBadge();
-                updateScoreboardNames();
-                updateUI();
-                document.getElementById('chat-btn').style.display = '';
-                document.getElementById('sync-btn').style.display = '';
-                document.getElementById('back-to-games-btn').style.display = gameState.isAsync ? '' : 'none';
-                if (isMyTurn()) {
-                    enableControlsForHuman();
-                    document.getElementById('throw-btn').disabled = false;
-                    TabNotify.notify();
-                } else {
-                    disableControlsForBot();
-                    document.getElementById('throw-btn').disabled = true;
-                }
-            }, 1500);
+            setTimeout(begin, 1500);
         });
-
-        // ============================================================
-        // v112: SERVER-AUTHORITATIVE CALLBACKS
-        // Server runs physics and sends throw_result to BOTH players.
-        // ============================================================
 
         // Opponent started a throw — server is simulating physics
         CurlingNetwork.onOpponentThrowStarted((data) => {
-            console.log('[OPP-THROW-STARTED] Server is simulating opponent throw');
+            console.log('[OPP-THROW-STARTED] seq=' + data.seq);
 
-            // Safety net: clear stuck disconnect overlay
-            if (!gameState.opponentConnected) {
-                gameState.opponentConnected = true;
-                hideDisconnectOverlay();
-            }
-
-            // Cancel any in-progress replay
+            // Cancel any in-progress replay (restores real board first)
             if (gameState.isReplaying && gameState._replayRestore) {
                 gameState._replayRestore();
             }
             hideReplayButton();
-            // v122b: Don't hide submit button here — user needs time to tap it
-            // It will hide on their next throw (deliverStone), end scoring (endEnd), or reset
+            const endOverlay = document.getElementById('end-summary-overlay');
+            if (endOverlay && endOverlay.style.display !== 'none') endOverlay.style.display = 'none';
+            if (typeof data.seq === 'number') gameState._lastSeq = Math.max(gameState._lastSeq, data.seq);
 
             gameState._opponentThrowPending = true;
-
-            // Disable throw controls — opponent is throwing
+            gameState._myThrowInFlight = false;
             document.getElementById('throw-btn').disabled = true;
             document.getElementById('throw-btn').style.display = 'none';
 
-            // v114: Create local prediction stone for smooth rendering
+            // Start from the server's pre-throw board so stone indices line up
+            // with sync_positions exactly.
+            if (Array.isArray(data.preThrowStones)) {
+                gameState.stones = data.preThrowStones.map(s => {
+                    const st = createStone(s.team, s.x, s.y, 0, 0, 0);
+                    st.active = true;
+                    return st;
+                });
+            }
+            const opponentTeam = gameState.myTeam === TEAMS.RED ? TEAMS.YELLOW : TEAMS.RED;
+            gameState.currentTeam = opponentTeam;
+
             if (data.throwParams) {
                 const tp = data.throwParams;
                 const stoneSpeed = CurlingPhysics.weightToSpeed(tp.weight);
@@ -4206,9 +4566,7 @@
                 const vx = stoneSpeed * Math.sin(aimRad);
                 const vy = stoneSpeed * Math.cos(aimRad);
                 const omega = CurlingPhysics.rotationsToAngularVelocity(tp.spinAmount, stoneSpeed) * tp.spinDir;
-
-                const throwingTeam = gameState.currentTeam;
-                const stone = createStone(throwingTeam, startX, startY, vx, vy, omega);
+                const stone = createStone(opponentTeam, startX, startY, vx, vy, omega);
                 stone.moving = true;
                 gameState.stones.push(stone);
                 gameState.deliveredStone = stone;
@@ -4216,56 +4574,47 @@
                 VIEW.followStone = true;
             }
 
-            gameState.phase = 'delivering'; // Enable physics prediction in gameLoop
-
-            // v115b: Non-thrower does NOT sweep — hide sweep button, just watch
+            gameState.phase = 'delivering'; // client-side prediction in gameLoop
             gameState.sweepLevel = 'none';
             gameState.isSweeping = false;
             document.getElementById('sweep-toggle-btn').style.display = 'none';
-
             updateUI();
 
-            // Animate sliders for visual feedback (non-blocking)
             if (!document.hidden && data.throwParams) {
                 const tp = data.throwParams;
                 animateOpponentSliders(tp.aim, tp.weight, tp.spinDir, tp.spinAmount, () => { });
             }
         });
 
-        // v114: sync_positions — server correction for client-side prediction.
-        // Corrects position drift every ~100ms. Does NOT change phase (keeps 'delivering'
-        // so client physics prediction continues running in gameLoop).
+        // sync_positions — server correction for client-side prediction (~100ms)
         CurlingNetwork.onSyncPositions((data) => {
-            if (gameState.phase !== 'delivering' && gameState.phase !== 'settling' && !gameState._opponentThrowPending) return;
+            if (gameState.isReplaying) return;
+            if (!gameState._opponentThrowPending && !gameState._myThrowInFlight) return;
+            if (typeof data.seq === 'number' && data.seq < gameState._lastSeq) return;
+            if (!data.stones || data.stones.length === 0) return;
 
-            if (data.stones && data.stones.length > 0) {
-                for (let i = 0; i < data.stones.length; i++) {
-                    const serverStone = data.stones[i];
-                    let localStone = gameState.stones[i];
-
-                    if (!localStone) {
-                        localStone = createStone(serverStone.team, serverStone.x, serverStone.y, 0, 0, 0);
-                        gameState.stones[i] = localStone;
-                    }
-
-                    // Correct position from server (overrides local prediction drift)
-                    localStone.x = serverStone.x;
-                    localStone.y = serverStone.y;
-                    localStone.angle = serverStone.angle;
-                    localStone.active = serverStone.active;
-                    localStone.moving = serverStone.moving;
-                }
-
-                // Ensure delivered stone and camera are tracking
-                const delivered = gameState.stones[gameState.stones.length - 1];
-                if (delivered && delivered.moving) {
-                    gameState.deliveredStone = delivered;
-                    VIEW.followStone = true;
-                }
+            // Index mismatch = we missed something; rebuild from the server's list
+            if (gameState.stones.length !== data.stones.length) {
+                gameState.stones = data.stones.map(s => createStone(s.team, s.x, s.y, 0, 0, 0));
             }
+            for (let i = 0; i < data.stones.length; i++) {
+                const serverStone = data.stones[i];
+                const localStone = gameState.stones[i];
+                localStone.x = serverStone.x;
+                localStone.y = serverStone.y;
+                localStone.angle = serverStone.angle;
+                localStone.active = serverStone.active;
+                localStone.moving = serverStone.moving;
+            }
+            const delivered = gameState.stones[gameState.stones.length - 1];
+            if (delivered && delivered.moving) {
+                gameState.deliveredStone = delivered;
+                VIEW.followStone = true;
+            }
+            if (gameState.phase !== 'delivering') gameState.phase = 'delivering';
         });
 
-        // v112: opponent_sweep_change — show visual sweep feedback for opponent
+        // opponent_sweep_change — show visual sweep feedback for opponent
         CurlingNetwork.onOpponentSweepChange((data) => {
             const btn = document.getElementById('sweep-toggle-btn');
             if (data.level === 'hard') {
@@ -4283,203 +4632,128 @@
             }
         });
 
-        // v112: throw_result — server finished physics, final state for BOTH players
+        // throw_result — server finished physics; final state for BOTH players
         CurlingNetwork.onThrowResult((data) => {
-            try {
-                console.log('[THROW_RESULT] stones=' + (data.stones ? data.stones.length : 0) +
-                    ' currentTeam=' + data.currentTeam + ' endComplete=' + data.endComplete +
-                    ' gameOver=' + data.gameOver + ' hog=' + data.hogViolation + ' fgz=' + data.fgzViolation);
+            console.log('[THROW_RESULT] seq=' + data.seq + ' stones=' + (data.stones ? data.stones.length : 0) +
+                ' next=' + data.currentTeam + ' endComplete=' + data.endComplete + ' gameOver=' + data.gameOver);
+            ConnStatus.ok();
 
-                // Connection is alive — reset all throw-in-progress state
-                gameState._awaitingConnectionVerify = false;
-                gameState._opponentThrowPending = false;
-                gameState._myThrowInFlight = false; // v115b
-                physicsAccumulator = 0; // v114: Stop client-side prediction
+            const snap = {
+                seq: data.seq, epoch: data.epoch,
+                phase: data.gameOver ? 'finished' : 'playing',
+                mode: data.mode,
+                currentTeam: data.currentTeam,
+                settledStones: data.stones || [],
+                redThrown: data.redThrown, yellowThrown: data.yellowThrown,
+                currentEnd: data.currentEnd, totalEnds: data.totalEnds,
+                redScore: data.redScore, yellowScore: data.yellowScore,
+                hammer: data.hammer, endScores: data.endScores,
+                throwInProgress: false,
+                lastThrowParams: data.throwParams ? { ...data.throwParams, sweepTimeline: data.sweepTimeline || [] } : null,
+                lastPreThrowStones: data.preThrowStones || null,
+                lastThrowerTeam: data.throwerTeam,
+            };
+            if (!applyServerSnapshot(snap, { fromResult: true, endComplete: !!data.endComplete })) return;
 
-                // Apply stone positions from server (authoritative)
-                if (data.stones && data.stones.length >= 0) {
-                    gameState.stones = data.stones.map(s => {
-                        const stone = createStone(s.team, s.x, s.y, 0, 0, 0);
-                        stone.active = true;
-                        stone.moving = false;
-                        return stone;
-                    });
-                }
-
-                // Apply all game state from server (server is authoritative)
-                gameState.currentTeam = data.currentTeam;
-                gameState.redThrown = data.redThrown;
-                gameState.yellowThrown = data.yellowThrown;
-                gameState.redScore = data.redScore;
-                gameState.yellowScore = data.yellowScore;
-                gameState.currentEnd = data.currentEnd;
-                gameState.totalEnds = data.totalEnds;
-                gameState.hammer = data.hammer;
-                gameState.endScores = data.endScores || gameState.endScores;
-
-                // Store throw data for replay
-                if (data.throwParams) {
-                    gameState.lastOpponentShot = { ...data.throwParams };
-                    gameState.lastOpponentShot.sweepLevel = data.throwParams.sweepLevel || 'none';
-                    // v127: Store sweep timeline for accurate replay
-                    if (data.sweepTimeline && data.sweepTimeline.length > 0) {
-                        gameState.lastOpponentShot.sweepTimeline = data.sweepTimeline;
-                    }
-                }
-                if (data.preThrowStones) {
-                    gameState.lastOpponentShotStones = data.preThrowStones.map(s => ({
-                        team: s.team, x: s.x, y: s.y, vx: 0, vy: 0, omega: 0, active: true, moving: false,
-                    }));
-                }
-
-                // v120: Store full throw data for Best Shot submission
-                if (data.throwParams && data.preThrowStones) {
-                    gameState._lastThrowData = {
-                        throwParams: data.throwParams,
-                        preThrowStones: data.preThrowStones,
-                        finalStones: data.stones || [],
-                        throwerTeam: data.throwerTeam || gameState.myTeam,
-                    };
-                }
-
-                // Clean up delivery state
-                gameState.deliveredStone = null;
-                gameState.isSweeping = false;
-                gameState.sweepLevel = 'none';
-                document.getElementById('sweep-toggle-btn').style.display = 'none';
-                document.getElementById('sweep-toggle-btn').classList.remove('sweeping', 'opponent-sweeping');
-                VIEW.followStone = false;
-
-                // Hide welcome-back popup if showing
-                const popup = document.getElementById('welcome-back-overlay');
-                if (popup && popup.style.display !== 'none') {
-                    popup.style.display = 'none';
-                }
-
-                updateUI();
-
-                // Game over?
-                if (data.gameOver) {
-                    gameState.phase = 'gameover';
-                    showGameOver();
-                    return;
-                }
-
-                // End complete (but game continues)?
-                if (data.endComplete) {
-                    // v115: Get the scoring result from the last endScores entry
-                    const lastEndResult = (data.endScores && data.endScores.length > 0)
-                        ? data.endScores[data.endScores.length - 1]
-                        : { team: null, points: 0 };
-                    const completedEnd = data.currentEnd - 1; // server already incremented
-
-                    // Reset local state for new end
-                    gameState.stones = [];
-                    gameState.deliveredStone = null;
-                    gameState.lastOpponentShot = null;
-                    gameState.lastOpponentShotStones = null;
-                    updateUI();
-
-                    // Show end summary popup — Continue button sets up next turn
-                    showEndSummary(completedEnd, lastEndResult.team, lastEndResult.points, data.hammer);
-                    return;
-                }
-
-                // Normal turn transition — set up for next throw
-                gameState.phase = 'aiming';
-                document.getElementById('aim-slider').value = 0;
-                document.getElementById('aim-value').textContent = '0.0°';
-                updateUI();
-                setupTurnControls();
-
-                // v114: Both players see throws live now — no auto-replay needed.
-                // Just show the replay button if they want to watch it again.
-                if (data.throwParams && gameState.lastOpponentShotStones) {
-                    showReplayButton();
-                }
-
-                // v120: Show submit button for Best Shot (only for YOUR throws, logged in)
-                if (data.throwerTeam === gameState.myTeam && localStorage.getItem('curling_token')) {
-                    showSubmitShotButton();
-                }
-            } catch (err) {
-                console.error('[THROW_RESULT] ERROR:', err);
-                // Emergency recovery
-                gameState.phase = 'aiming';
-                gameState.deliveredStone = null;
-                gameState._opponentThrowPending = false;
-                gameState._myThrowInFlight = false;
-                if (data.currentTeam) gameState.currentTeam = data.currentTeam;
-                updateUI();
-                setupTurnControls();
-            }
-        });
-
-        // Connection verified alive after tab refocus (pong received)
-        CurlingNetwork.onConnectionVerified(({ currentTeam, throwInProgress } = {}) => {
-            gameState._awaitingConnectionVerify = false;
-            console.log('[CONN_VERIFIED] pong received — phase=' + gameState.phase
-                + ' localTeam=' + gameState.currentTeam
-                + ' serverTeam=' + currentTeam
-                + ' throwInProgress=' + throwInProgress);
-
-            // Safety net: clear stuck disconnect overlay
-            if (!gameState.opponentConnected) {
-                gameState.opponentConnected = true;
-                hideDisconnectOverlay();
+            // v120: full throw data for Best Shot submission
+            if (data.throwParams && data.preThrowStones) {
+                gameState._lastThrowData = {
+                    throwParams: data.throwParams,
+                    preThrowStones: data.preThrowStones,
+                    finalStones: data.endStones || data.stones || [],
+                    throwerTeam: data.throwerTeam || gameState.myTeam,
+                };
             }
 
-            // If welcome-back popup is showing, it handles everything on dismiss
-            const popupVisible = document.getElementById('welcome-back-overlay').style.display !== 'none';
-            if (popupVisible) {
+            if (data.gameOver) return; // applyServerSnapshot showed the game-over screen
+
+            if (data.endComplete) {
+                const lastEndResult = (data.endScores && data.endScores.length > 0)
+                    ? data.endScores[data.endScores.length - 1]
+                    : { team: null, points: 0 };
+                gameState.lastOpponentShot = null;
+                gameState.lastOpponentShotStones = null;
+                hideReplayButton();
+                showEndSummary(data.currentEnd - 1, lastEndResult.team, lastEndResult.points, data.hammer);
                 return;
             }
 
-            // v112: Sync currentTeam with server's authoritative value
-            if (currentTeam && currentTeam !== gameState.currentTeam && !throwInProgress) {
-                gameState.currentTeam = currentTeam;
-                updateUI();
+            document.getElementById('aim-slider').value = 0;
+            document.getElementById('aim-value').textContent = '0.0°';
+            if (data.throwerTeam === gameState.myTeam && localStorage.getItem('curling_token')) {
+                showSubmitShotButton();
             }
-
-            setupTurnControls();
         });
 
-        // If the server rejects our throw (not our turn, not in room, etc.),
-        // go back to aiming. v112: Server handles throw counts, no revert needed.
-        CurlingNetwork.onThrowRejected(({ reason, serverCurrentTeam }) => {
-            console.log('[THROW_REJECTED] reason=' + reason + ' serverCurrentTeam=' + serverCurrentTeam
-                + ' myTeam=' + gameState.myTeam + ' localCurrentTeam=' + gameState.currentTeam
-                + ' phase=' + gameState.phase);
+        // Full snapshot on request (tab return, sync button, stuck throw, dup throw)
+        CurlingNetwork.onState((data) => {
+            if (!gameState.onlineMode) return;
+            if (!data.inRoom) {
+                // Server doesn't have us in the game (socket replaced, server
+                // restarted, …) — take our seat back.
+                console.log('[STATE] not in room on server — rejoining');
+                CurlingNetwork.rejoin();
+                return;
+            }
+            if (data.roomCode && gameState.roomCode && data.roomCode !== gameState.roomCode) return;
+            const force = !!gameState._forceNextSnapshot;
+            gameState._forceNextSnapshot = false;
+            if (data.yourTeam) gameState.myTeam = data.yourTeam;
+            if (typeof data.isAsync === 'boolean') gameState.isAsync = data.isAsync;
+            applyServerSnapshot(data.gameState, { force });
+            ConnStatus.ok();
+        });
 
+        // Pong after tab refocus / zombie check: connection is alive
+        CurlingNetwork.onConnectionVerified(({ inRoom, seq, epoch } = {}) => {
+            ConnStatus.ok();
+            if (!gameState.onlineMode || !gameState.roomCode) return;
+            if (!inRoom || inRoom !== gameState.roomCode) {
+                console.log('[CONN_VERIFIED] server lost our seat — rejoining');
+                CurlingNetwork.rejoin();
+                return;
+            }
+            if (seq !== gameState._lastSeq || epoch !== gameState._lastEpoch) {
+                CurlingNetwork.requestState();
+            } else {
+                setupTurnControls();
+            }
+        });
+
+        CurlingNetwork.onThrowAck(() => {
+            ConnStatus.ok();
+        });
+
+        // Server rejected our throw — its snapshot says what's actually true
+        CurlingNetwork.onThrowRejected(({ reason, serverCurrentTeam, gameState: snap }) => {
+            console.log('[THROW_REJECTED] reason=' + reason + ' server=' + serverCurrentTeam + ' local=' + gameState.currentTeam);
             DebugPanel.log('[THROW_REJECTED] ' + reason + ' server=' + serverCurrentTeam + ' local=' + gameState.currentTeam);
-
-            // v112: No local stone was created for online throws, just reset phase
-            gameState.phase = 'aiming';
-            gameState.deliveredStone = null;
-            VIEW.followStone = false;
-
-            // Sync currentTeam with server's authoritative value
-            if (serverCurrentTeam) {
-                gameState.currentTeam = serverCurrentTeam;
+            gameState._myThrowInFlight = false;
+            if (snap) {
+                applyServerSnapshot(snap, { force: true });
+            } else {
+                gameState.phase = 'aiming';
+                gameState.deliveredStone = null;
+                VIEW.followStone = false;
+                CurlingNetwork.requestState();
+                updateUI();
+                setupTurnControls();
             }
-
-            updateUI();
-            setupTurnControls();
+            if (reason === 'not_your_turn') showGameToast("Not your turn yet — synced with the server");
         });
 
+        // Guest games only (signed-in games use opponent_presence)
         CurlingNetwork.onOpponentDisconnected(() => {
-            // v124b: Don't show disconnect overlay for async games — player just left
             if (gameState.isAsync) return;
             gameState.opponentConnected = false;
+            updateScoreboardNames();
             showDisconnectOverlay();
         });
 
         CurlingNetwork.onOpponentReconnected(({ opponent }) => {
             gameState.opponentConnected = true;
-            if (opponent) {
-                gameState.opponentInfo = opponent;
-                updateScoreboardNames();
-            }
+            if (opponent) gameState.opponentInfo = opponent;
+            updateScoreboardNames();
             hideDisconnectOverlay();
         });
 
@@ -4492,31 +4766,20 @@
         });
 
         CurlingNetwork.onRematchRequested(() => {
-            // Auto-accept for simplicity: show a brief notification then start
             const rematchBtn = document.getElementById('rematch-btn');
             rematchBtn.textContent = 'Opponent wants rematch!';
         });
 
+        // Legacy servers only (v130 servers send game_start for rematches)
         CurlingNetwork.onRematchAccepted(({ yourTeam, opponent, totalEnds }) => {
             gameState.myTeam = yourTeam;
             gameState.opponentInfo = opponent;
             document.getElementById('game-over-screen').style.display = 'none';
             resetGame();
             if (totalEnds) gameState.totalEnds = totalEnds;
-            showOnlineTeamBadge();
-            updateScoreboardNames();
-            updateUI();
-            if (isMyTurn()) {
-                enableControlsForHuman();
-                document.getElementById('throw-btn').disabled = false;
-                TabNotify.notify();
-            } else {
-                disableControlsForBot();
-                document.getElementById('throw-btn').disabled = true;
-            }
+            enterOnlineGameUI();
+            CurlingNetwork.requestState();
         });
-
-        // v125: Create Game removed — games created from My Games panel
 
         CurlingNetwork.onRoomJoined(() => {
             // Game will start via onGameStart
@@ -4524,7 +4787,6 @@
 
         CurlingNetwork.onRoomError(({ error, code }) => {
             const joinError = document.getElementById('join-error');
-            // Friendlier messages for share link users
             if (error === 'Room not found') {
                 joinError.textContent = 'This game room no longer exists. Ask your friend for a new link.';
             } else if (error === 'Room is full') {
@@ -4533,7 +4795,6 @@
                 joinError.textContent = error;
             }
             joinError.style.display = 'block';
-            // Make sure the join panel is visible so they see the error
             showLobbyPanel('lobby-join-panel');
         });
 
@@ -4545,147 +4806,89 @@
             showLobbyPanel('lobby-menu');
         });
 
-        // v101: Simplified onReconnected — popup handles mid-throw recovery now.
-        // Just apply the server snapshot and sync controls.
-        // ============================================================
-        // v112: SIMPLIFIED RECONNECT — server owns all state
-        // ============================================================
+        // Rejoined our seat (after reconnect, app switch, reload, push tap, deploy)
         CurlingNetwork.onReconnected(({ yourTeam, gameState: serverState, opponent, isAsync, roomCode, opponentOnline }) => {
-            console.log('[GAME] onReconnected v112: myTeam=' + yourTeam + ' serverState=' + !!serverState + ' isAsync=' + !!isAsync);
-            gameState._awaitingConnectionVerify = false;
-            gameState._pendingAsyncResume = null; // v126d: clear deferred resume
+            console.log('[GAME] onReconnected: team=' + yourTeam + ' room=' + roomCode + ' seq=' + (serverState && serverState.seq));
+            gameState._pendingAsyncResume = null;
+            const switchingGames = gameState.roomCode && roomCode && gameState.roomCode !== roomCode;
             gameState.myTeam = yourTeam;
             gameState.onlineMode = true;
-            gameState.opponentConnected = opponentOnline !== false; // v128
-            gameState.opponentInfo = opponent;
-            if (isAsync) gameState.isAsync = true;
+            gameState.botMode = false;
+            gameState.opponentConnected = opponentOnline !== false;
+            if (opponent) gameState.opponentInfo = opponent;
+            gameState.isAsync = !!isAsync;
             if (roomCode) gameState.roomCode = roomCode;
-            gameState._opponentThrowPending = false;
-            gameState._myThrowInFlight = false;
-            hideDisconnectOverlay();
-            dismissWelcome();
-            hideLobbyScreen();
-            showOnlineTeamBadge();
-            updateScoreboardNames();
-            document.getElementById('chat-btn').style.display = '';
-            document.getElementById('sync-btn').style.display = '';
-            document.getElementById('back-to-games-btn').style.display = gameState.isAsync ? '' : 'none';
-
+            if (switchingGames) {
+                document.getElementById('end-summary-overlay').style.display = 'none';
+                hideSubmitShotButton();
+            }
+            enterOnlineGameUI();
             _endOfEndStuckTimer = 0;
-
-            // Cancel any pending replay
-            if (gameState.isReplaying && gameState._replayRestore) {
-                gameState._replayRestore();
-            }
-
-            // Hide welcome-back popup
-            const popup = document.getElementById('welcome-back-overlay');
-            if (popup && popup.style.display !== 'none') {
-                popup.style.display = 'none';
-            }
-
-            // v112: Apply full authoritative state from server
-            if (serverState) {
-                // Apply stone positions
-                if (serverState.settledStones) {
-                    gameState.stones = serverState.settledStones.map(s => {
-                        const stone = createStone(s.team, s.x, s.y, 0, 0, 0);
-                        stone.active = true;
-                        stone.moving = false;
-                        return stone;
-                    });
-                }
-
-                gameState.currentTeam = serverState.currentTeam || TEAMS.RED;
-                gameState.redThrown = serverState.redThrown || 0;
-                gameState.yellowThrown = serverState.yellowThrown || 0;
-                gameState.currentEnd = serverState.currentEnd || 1;
-                gameState.totalEnds = serverState.totalEnds || 4;
-                gameState.redScore = serverState.redScore || 0;
-                gameState.yellowScore = serverState.yellowScore || 0;
-                gameState.hammer = serverState.hammer || TEAMS.YELLOW;
-                gameState.endScores = serverState.endScores || [];
-
-                document.getElementById('red-total').textContent = gameState.redScore;
-                document.getElementById('yellow-total').textContent = gameState.yellowScore;
-                document.getElementById('current-end').textContent = gameState.currentEnd;
-
-                // Store last throw params for replay if provided
-                if (serverState.lastThrowParams) {
-                    gameState.lastOpponentShot = { ...serverState.lastThrowParams };
-                }
-                if (serverState.lastPreThrowStones) {
-                    gameState.lastOpponentShotStones = serverState.lastPreThrowStones.map(s => ({
-                        team: s.team, x: s.x, y: s.y, vx: 0, vy: 0, omega: 0, active: true, moving: false,
-                    }));
-                }
-
-                // If server has a throw in progress, show waiting state
-                if (serverState.throwInProgress) {
-                    console.log('[GAME] onReconnected — throw in progress on server, waiting for result');
-                    gameState.phase = 'delivering';
-                    document.getElementById('throw-btn').disabled = true;
-                    document.getElementById('throw-btn').style.display = 'none';
-
-                    // v115b: If I'm the throwing player, show sweep controls
-                    if (serverState.currentTeam === yourTeam) {
-                        gameState._myThrowInFlight = true;
-                        gameState.sweepLevel = 'none';
-                        gameState.isSweeping = false;
-                        const sweepBtn = document.getElementById('sweep-toggle-btn');
-                        sweepBtn.style.display = 'block';
-                        sweepBtn.textContent = 'HOLD TO SWEEP';
-                        sweepBtn.classList.remove('sweeping', 'opponent-sweeping');
-                    } else {
-                        // Non-thrower: just mark opponent throw pending, no sweep button
-                        gameState._opponentThrowPending = true;
-                    }
-
-                    updateUI();
-                    return; // throw_result will arrive when server physics completes
-                }
-            }
-
-            // Clean up
-            gameState.deliveredStone = null;
-            gameState._nextTurnScheduled = false;
-            VIEW.followStone = false;
-
-            // Handle game-over
-            if (serverState && serverState.phase === 'finished') {
-                gameState.phase = 'gameover';
-                showGameOver();
-                return;
-            }
-
-            // Normal case: aiming phase
-            gameState.phase = 'aiming';
-            updateUI();
-            setupTurnControls();
-
-            // Offer replay of last shot if available
-            if (serverState && serverState.lastThrowParams) {
-                showReplayButton();
-            }
+            if (serverState) applyServerSnapshot(serverState, { force: true });
+            else { updateUI(); setupTurnControls(); }
+            ConnStatus.ok('Back in the game');
         });
 
         CurlingNetwork.onDisconnect(() => {
-            // Network disconnected — immediately disable throw so stale input can't fire
             console.log('[GAME] onDisconnect — disabling throw button');
             document.getElementById('throw-btn').disabled = true;
+            if (gameState.onlineMode) ConnStatus.show('Reconnecting…');
         });
 
-        CurlingNetwork.onReconnectFailed(() => {
-            console.log('[GAME] onReconnectFailed received');
-            clearOnlineMode('reconnect-failed');
+        CurlingNetwork.onSocketReopened(({ inGame }) => {
+            if (!inGame) ConnStatus.ok();
+        });
+
+        CurlingNetwork.onReconnectFailed(({ reason } = {}) => {
+            console.log('[GAME] onReconnectFailed reason=' + reason);
+            ConnStatus.ok();
+            const wasOnline = gameState.onlineMode;
+            gameState.onlineMode = false;
+            gameState.myTeam = null;
+            gameState.roomCode = null;
+            gameState.isAsync = false;
             resetGame();
-            hideLobbyScreen();
             hideDisconnectOverlay();
-            // Restore welcome screen if it was hidden during auto-rejoin attempt
-            const welcomeEl = document.getElementById('welcome-screen');
-            if (welcomeEl) {
-                welcomeEl.style.display = '';
-                welcomeEl.style.opacity = '1';
+            SeatTaken.hide();
+            document.getElementById('online-team-badge').style.display = 'none';
+            document.getElementById('chat-btn').style.display = 'none';
+            document.getElementById('sync-btn').style.display = 'none';
+            document.getElementById('back-to-games-btn').style.display = 'none';
+            if (wasOnline && localStorage.getItem('curling_token')) {
+                // Signed in → back to the lobby (game may be finished / not ours)
+                showLobbyScreen();
+                showLobbyPanel('lobby-my-games-panel');
+                CurlingNetwork.sendGetMyGames();
+                if (reason === 'not_found') showLobbyToast('That game has ended.');
+            } else {
+                const welcomeEl = document.getElementById('welcome-screen');
+                if (welcomeEl) {
+                    welcomeEl.style.display = '';
+                    welcomeEl.style.opacity = '1';
+                }
+            }
+        });
+
+        // Another tab/device took this seat
+        CurlingNetwork.onSeatTaken(() => {
+            if (!gameState.onlineMode) return;
+            SeatTaken.show();
+        });
+
+        // Live ⇄ async (player stepped away / both back)
+        CurlingNetwork.onGameModeChanged(({ mode, reason, awayTeam, awayName }) => {
+            if (!gameState.onlineMode) return;
+            gameState.isAsync = mode === 'async';
+            updateModeUI();
+            if (mode === 'async' && awayTeam && awayTeam !== gameState.myTeam) {
+                gameState.opponentConnected = false;
+                updateScoreboardNames();
+                showGameToast((awayName || 'Your opponent') + ' stepped away — this game moved to My Games. ' +
+                    (isMyTurn() ? 'Take your turn; we\u2019ll notify them.' : 'We\u2019ll notify you when it\u2019s your turn.'), 6000);
+            } else if (mode === 'live') {
+                gameState.opponentConnected = true;
+                updateScoreboardNames();
+                showGameToast('Both players are back — live game', 3000);
             }
         });
 
@@ -4803,10 +5006,15 @@
 
         // v128: Opponent online/offline status updates
         CurlingNetwork.onOpponentPresence(({ online }) => {
-            // Update in-game scoreboard dot
-            if (gameState.isAsync && gameState.onlineMode) {
+            // Update in-game scoreboard dot (v130: every online game)
+            if (gameState.onlineMode) {
+                const was = gameState.opponentConnected;
                 gameState.opponentConnected = online;
                 updateScoreboardNames();
+                if (!gameState.isAsync && was !== online) {
+                    const name = gameState.opponentInfo ? gameState.opponentInfo.username : 'Opponent';
+                    showGameToast(online ? name + ' is back' : name + ' stepped away — we’ll notify them when it’s their turn', online ? 2500 : 4500);
+                }
             }
             // Refresh My Games list if lobby is visible
             const myGamesPanel = document.getElementById('lobby-my-games-panel');
@@ -4861,7 +5069,9 @@
         });
 
         CurlingNetwork.onGameLeft(() => {
-            // Returned to lobby from an async game — reset UI without disconnecting WS
+            // Returned to lobby from a game — reset UI without disconnecting WS
+            CurlingNetwork.forgetGame();
+            SeatTaken.hide();
             gameState.onlineMode = false;
             gameState.myTeam = null;
             gameState.roomCode = null;
@@ -4932,8 +5142,10 @@
                 }
             }
             CurlingNetwork.sendGetProfile();
-            // Set up push notifications for logged-in users
-            PushSetup.setup();
+            // v130: Subscribe silently if already allowed; otherwise show the
+            // "Turn alerts" button (iOS only allows the prompt from a tap)
+            PushSetup.init();
+            updateModeUI();
             // Show friends, leaderboard, history, and best shots buttons for logged-in users
             document.getElementById('lobby-friends').style.display = 'block';
             document.getElementById('lobby-leaderboard').style.display = 'block';
@@ -5626,7 +5838,7 @@
         if (activeSession && activeSession.roomCode && activeSession.roomCode.toUpperCase() === code) {
             console.log('[INVITE] Already in room ' + code + ' — reconnecting instead of joining');
             document.getElementById('join-invite-banner').style.display = 'none';
-            CurlingNetwork.sendReconnect(activeSession.roomCode, activeSession.myTeam);
+            CurlingNetwork.sendReconnect(activeSession.roomCode, activeSession.myTeam, activeSession.seatToken);
             return;
         }
 
@@ -5783,7 +5995,7 @@
             }
             // The reconnect message is sent by network.js attemptReconnect automatically,
             // but since this is a fresh page load (not a WS reconnect), we need to send it manually.
-            CurlingNetwork.sendReconnect(session.roomCode, session.myTeam);
+            CurlingNetwork.sendReconnect(session.roomCode, session.myTeam, session.seatToken);
         }).catch(() => {
             console.log('[REJOIN] Connection failed — clearing session');
             CurlingNetwork.clearActiveSession();

@@ -13,7 +13,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="Curling">
-    <link rel="apple-touch-icon" href="olympic-rings.svg">
+    <link rel="apple-touch-icon" href="icon-192.png">
     <meta name="description" content="Realistic curling game with real physics — Online Curling">
 
     <link rel="stylesheet" href="style.css">
@@ -80,6 +80,7 @@
                         <button class="ends-local-btn" data-ends="8">8</button>
                         <button class="ends-local-btn" data-ends="10">10</button>
                     </div>
+                    <button class="turn-alerts-btn settings-alerts-btn" style="display:none;">&#128276; Turn on turn alerts</button>
                 </div>
             </div>
             <div id="scoreboard">
@@ -315,6 +316,7 @@
                     <button id="lobby-leaderboard" class="lobby-btn" style="display:none;">Leaderboard</button>
                     <button id="lobby-history" class="lobby-btn" style="display:none;">Match History</button>
                     <button id="lobby-best-shots" class="lobby-btn" style="display:none;">Best Shots</button>
+                    <button class="lobby-btn secondary turn-alerts-btn" style="display:none;">&#128276; Turn on turn alerts</button>
                     <button id="lobby-back" class="lobby-btn secondary">Back</button>
                 </div>
                 <div id="lobby-join-panel" style="display:none;">
@@ -502,7 +504,10 @@
     <script>
         // Register service worker for PWA
         if ('serviceWorker' in navigator) {
-            navigator.serviceWorker.register('sw.js').catch(() => { });
+            navigator.serviceWorker.register('sw.js').then((reg) => {
+                // v130: pick up new versions promptly (PWAs can stay open for days)
+                setInterval(() => reg.update().catch(() => { }), 30 * 60 * 1000);
+            }).catch(() => { });
         }
     </script>
     <div id="chat-toast-container"></div>

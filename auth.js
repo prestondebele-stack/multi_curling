@@ -77,7 +77,7 @@ async function register(username, password, country, securityQuestion, securityA
 
         const user = result.rows[0];
         const token = uuidv4();
-        sessions.set(token, { userId: user.id, username: user.username });
+        await storeSession(token, { userId: user.id, username: user.username });
 
         return { token, username: user.username, userId: user.id };
     } catch (e) {
@@ -120,7 +120,7 @@ async function login(username, password) {
         await db.query('UPDATE users SET last_seen = NOW() WHERE id = $1', [user.id]);
 
         const token = uuidv4();
-        sessions.set(token, { userId: user.id, username: user.username });
+        await storeSession(token, { userId: user.id, username: user.username });
 
         return { token, username: user.username, userId: user.id };
     } catch (e) {
@@ -142,7 +142,7 @@ async function googleLogin(googleId) {
         const user = result.rows[0];
         await db.query('UPDATE users SET last_seen = NOW() WHERE id = $1', [user.id]);
         const token = uuidv4();
-        sessions.set(token, { userId: user.id, username: user.username });
+        await storeSession(token, { userId: user.id, username: user.username });
         return { token, username: user.username, userId: user.id };
     } catch (e) {
         console.error('Google login error:', e.message);
@@ -165,7 +165,7 @@ async function googleRegister(googleId, username, country, firstName, lastName) 
         );
         const user = result.rows[0];
         const token = uuidv4();
-        sessions.set(token, { userId: user.id, username: user.username });
+        await storeSession(token, { userId: user.id, username: user.username });
         return { token, username: user.username, userId: user.id };
     } catch (e) {
         if (e.code === '23505') {
@@ -179,12 +179,50 @@ async function googleRegister(googleId, username, country, firstName, lastName) 
     }
 }
 
-function getSession(token) {
-    return sessions.get(token) || null;
+// v130: Sessions are cached in memory and persisted to the DB so a server
+// restart / deploy doesn't log everyone out (and break in-game rejoin).
+const SESSION_MAX_AGE_DAYS = 90;
+
+async function storeSession(token, session) {
+    sessions.set(token, session);
+    if (!db.isAvailable()) return;
+    try {
+        await db.query(
+            'INSERT INTO sessions (token, user_id, username) VALUES ($1, $2, $3) ON CONFLICT (token) DO NOTHING',
+            [token, session.userId, session.username]
+        );
+    } catch (e) {
+        console.error('Store session error:', e.message);
+    }
+}
+
+async function getSession(token) {
+    if (!token || typeof token !== 'string') return null;
+    const cached = sessions.get(token);
+    if (cached) return cached;
+    if (!db.isAvailable()) return null;
+    try {
+        const result = await db.query(
+            `SELECT user_id, username FROM sessions
+             WHERE token = $1 AND last_used_at > NOW() - INTERVAL '${SESSION_MAX_AGE_DAYS} days'`,
+            [token]
+        );
+        if (result.rows.length === 0) return null;
+        const session = { userId: result.rows[0].user_id, username: result.rows[0].username };
+        sessions.set(token, session);
+        db.query('UPDATE sessions SET last_used_at = NOW() WHERE token = $1', [token]).catch(() => { });
+        return session;
+    } catch (e) {
+        console.error('Get session error:', e.message);
+        return null;
+    }
 }
 
 function removeSession(token) {
     sessions.delete(token);
+    if (db.isAvailable()) {
+        db.query('DELETE FROM sessions WHERE token = $1', [token]).catch(() => { });
+    }
 }
 
 async function getProfile(userId) {
@@ -501,27 +539,38 @@ async function voteShot(userId, shotId) {
 // v123: ASYNC MULTIPLAYER — persistent game state
 // ============================================================
 
-async function persistGameState(gameCode, state, redUserId, yellowUserId) {
+// opts.mode: 'live' | 'async'. opts.isMove: true only when a stone was actually
+// thrown (so viewing/leaving a game doesn't postpone stale reminders).
+async function persistGameState(gameCode, state, redUserId, yellowUserId, opts) {
     if (!db.isAvailable()) return;
+    const mode = (opts && opts.mode) || 'async';
+    const isMove = !!(opts && opts.isMove);
+    const phase = state.phase === 'finished' ? 'finished'
+        : state.phase === 'throwing' ? 'throwing'
+        : state.phase === 'waiting' ? 'waiting'
+        : 'playing';
     try {
         await db.query(`
             INSERT INTO async_games (game_code, red_user_id, yellow_user_id,
                 current_team, phase, settled_stones, red_thrown, yellow_thrown,
                 current_end, total_ends, red_score, yellow_score, hammer,
                 end_scores, fgz_protected_stones, last_throw_params, last_pre_throw_stones,
-                updated_at, last_move_at)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17, NOW(), NOW())
+                mode, seq, updated_at, last_move_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19, NOW(), NOW())
             ON CONFLICT (game_code) DO UPDATE SET
                 current_team = $4, phase = $5, settled_stones = $6,
                 red_thrown = $7, yellow_thrown = $8, current_end = $9,
                 total_ends = $10, red_score = $11, yellow_score = $12,
                 hammer = $13, end_scores = $14, fgz_protected_stones = $15,
                 last_throw_params = $16, last_pre_throw_stones = $17,
-                updated_at = NOW(), last_move_at = NOW()
+                mode = $18, seq = $19,
+                updated_at = NOW(),
+                last_move_at = CASE WHEN $20::boolean THEN CAST(NOW() AS TIMESTAMP) ELSE async_games.last_move_at END,
+                reminded_at = CASE WHEN $20::boolean THEN NULL ELSE async_games.reminded_at END
         `, [
             gameCode, redUserId, yellowUserId,
             state.currentTeam,
-            state.phase === 'finished' ? 'finished' : 'playing',
+            phase,
             JSON.stringify(state.settledStones || []),
             state.redThrown || 0,
             state.yellowThrown || 0,
@@ -534,9 +583,41 @@ async function persistGameState(gameCode, state, redUserId, yellowUserId) {
             JSON.stringify(state.fgzProtectedStones || []),
             state.lastThrowParams ? JSON.stringify(state.lastThrowParams) : null,
             state.lastPreThrowStones ? JSON.stringify(state.lastPreThrowStones) : null,
+            mode,
+            state.seq || 0,
+            isMove,
         ]);
     } catch (e) {
         console.error('Persist game state error:', e.message);
+    }
+}
+
+// v130: True if a game code is already used by a persisted game (live or async)
+async function gameCodeExists(gameCode) {
+    if (!db.isAvailable()) return false;
+    try {
+        const result = await db.query('SELECT 1 FROM async_games WHERE game_code = $1', [gameCode]);
+        return result.rows.length > 0;
+    } catch (e) {
+        return false;
+    }
+}
+
+// v130: Create the DB row for a live game between two signed-in players.
+// Returns false if the code is already taken (game then stays memory-only).
+async function createLiveGame(gameCode, redUserId, yellowUserId, totalEnds) {
+    if (!db.isAvailable()) return false;
+    try {
+        const result = await db.query(`
+            INSERT INTO async_games (game_code, red_user_id, yellow_user_id, total_ends, phase, mode)
+            VALUES ($1, $2, $3, $4, 'playing', 'live')
+            ON CONFLICT (game_code) DO NOTHING
+            RETURNING id
+        `, [gameCode, redUserId, yellowUserId, totalEnds]);
+        return result.rows.length > 0;
+    } catch (e) {
+        console.error('Create live game error:', e.message);
+        return false;
     }
 }
 
@@ -596,6 +677,7 @@ async function getMyGames(userId) {
                 currentEnd: row.current_end,
                 totalEnds: row.total_ends,
                 lastMoveAt: row.last_move_at,
+                mode: row.mode || 'async', // v130
             };
         });
     } catch (e) {
@@ -694,4 +776,4 @@ async function cancelGame(gameCode, userId) {
     }
 }
 
-module.exports = { register, login, googleLogin, googleRegister, getSession, removeSession, getProfile, recordGameResult, getRank, getSecurityQuestion, resetPassword, searchUsers, getLeaderboard, getGameHistory, submitShot, getBestShots, voteShot, persistGameState, loadGameState, getMyGames, createAsyncGame, joinAsyncGame, forfeitGame, cancelGame };
+module.exports = { register, login, googleLogin, googleRegister, getSession, storeSession, removeSession, gameCodeExists, createLiveGame, getProfile, recordGameResult, getRank, getSecurityQuestion, resetPassword, searchUsers, getLeaderboard, getGameHistory, submitShot, getBestShots, voteShot, persistGameState, loadGameState, getMyGames, createAsyncGame, joinAsyncGame, forfeitGame, cancelGame };

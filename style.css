@@ -3142,3 +3142,107 @@ input[type="range"]::-moz-range-thumb {
     margin-right: 4px;
     vertical-align: middle;
 }
+/* ================================================
+   v130: CONNECTION STATUS PILL / GAME TOASTS / SEAT TAKEN / TURN ALERTS
+   ================================================ */
+#conn-status {
+    position: fixed;
+    top: calc(env(safe-area-inset-top, 0px) + 10px);
+    left: 50%;
+    transform: translate(-50%, -12px);
+    z-index: 10001;
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+    color: #fff;
+    background: rgba(30, 30, 50, 0.92);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease, transform 0.2s ease;
+}
+#conn-status.visible { opacity: 1; transform: translate(-50%, 0); }
+#conn-status.pending::before {
+    content: '';
+    display: inline-block;
+    width: 10px; height: 10px;
+    margin-right: 8px;
+    vertical-align: -1px;
+    border: 2px solid rgba(255, 255, 255, 0.35);
+    border-top-color: #fff;
+    border-radius: 50%;
+    animation: conn-spin 0.8s linear infinite;
+}
+#conn-status.ok { background: rgba(46, 125, 50, 0.95); }
+@keyframes conn-spin { to { transform: rotate(360deg); } }
+
+#game-toast-container {
+    position: fixed;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 18px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 10000;
+    width: min(92vw, 440px);
+    pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.game-toast {
+    background: rgba(21, 101, 192, 0.96);
+    color: #fff;
+    padding: 10px 16px;
+    border-radius: 10px;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.35;
+    text-align: center;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+    animation: game-toast-in 0.25s ease-out;
+}
+@keyframes game-toast-in {
+    from { opacity: 0; transform: translateY(10px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+#seat-taken-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.7);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 10002;
+}
+.seat-taken-content {
+    background: rgba(20, 20, 45, 0.97);
+    border: 1px solid #1565c0;
+    border-radius: 12px;
+    padding: 24px 28px;
+    text-align: center;
+    max-width: 320px;
+}
+.seat-taken-content p {
+    color: #e3f2fd;
+    font-size: 16px;
+    font-weight: 600;
+    margin-bottom: 16px;
+}
+
+.settings-alerts-btn {
+    display: block;
+    width: 100%;
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    background: rgba(255, 255, 255, 0.08);
+    color: #fff;
+    font-size: 13px;
+    cursor: pointer;
+}
+.turn-alerts-btn.enabled {
+    border-color: rgba(76, 175, 80, 0.6);
+    color: #a5d6a7;
+}

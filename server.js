@@ -18,6 +18,34 @@ const CurlingPhysics = require('./physics');
 const PORT = process.env.PORT || 3000;
 
 // --------------------------------------------------------
+// v130: STABILITY TUNING (env-overridable so tests can shorten them)
+// --------------------------------------------------------
+const envMs = (name, def) => {
+    const v = parseInt(process.env[name], 10);
+    return Number.isFinite(v) && v > 0 ? v : def;
+};
+const HEARTBEAT_MS = envMs('HEARTBEAT_MS', 20000);         // server ws ping interval (2 misses = dead)
+const ACTIVE_WINDOW_MS = envMs('ACTIVE_WINDOW_MS', 45000); // no message for this long = not active
+const AWAY_NOTIFY_MS = envMs('AWAY_NOTIFY_MS', 10000);     // tell opponent "away" after this
+const AWAY_PUSH_MS = envMs('AWAY_PUSH_MS', 20000);         // push "your turn" once away this long
+const ABANDON_MS = envMs('ABANDON_MS', 90000);             // live game -> async after this
+const GUEST_GRACE_MS = envMs('GUEST_GRACE_MS', 45000);     // guest games: show disconnect overlay
+const GUEST_LEAVE_MS = envMs('GUEST_LEAVE_MS', 300000);    // guest games: then end the room
+const EVICT_MS = envMs('EVICT_MS', 300000);                // persisted room: drop from memory
+const WATCHDOG_MS = envMs('WATCHDOG_MS', 2000);            // room watchdog tick
+const THROW_TIMEOUT_MS = envMs('THROW_TIMEOUT_MS', 30000); // force-settle a stuck simulation
+const SIM_STEPS_PER_TICK = envMs('SIM_STEPS_PER_TICK', 12); // tests speed up the simulation
+const SERVER_EPOCH = Math.random().toString(36).slice(2, 10); // changes on every restart
+
+// Never let one bad message or timer take the whole server (and every game) down.
+process.on('uncaughtException', (err) => {
+    console.error('[FATAL-CAUGHT] uncaughtException:', err && err.stack ? err.stack : err);
+});
+process.on('unhandledRejection', (reason) => {
+    console.error('[FATAL-CAUGHT] unhandledRejection:', reason && reason.stack ? reason.stack : reason);
+});
+
+// --------------------------------------------------------
 // PUSH NOTIFICATION CONFIG
 // --------------------------------------------------------
 if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
@@ -32,6 +60,12 @@ if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
 }
 
 async function sendPushNotification(userId, title, body, extra) {
+    if (!userId) return;
+    // Test hook: record pushes on stdout instead of sending them
+    if (process.env.PUSH_TEST_LOG) {
+        console.log('[PUSH_TEST] ' + JSON.stringify({ userId, title, body, ...(extra || {}) }));
+        return;
+    }
     if (!db.isAvailable() || !process.env.VAPID_PUBLIC_KEY) return;
     try {
         const result = await db.query(
@@ -110,18 +144,33 @@ const MIME_TYPES = {
 // --------------------------------------------------------
 const PUBLIC_DIR = __dirname; // game files are in same directory
 
+// v130: Only these files are public. Previously any file in the folder could be
+// downloaded (server source, .git/, local settings).
+const PUBLIC_FILES = new Set([
+    '/index.html', '/style.css', '/game.js', '/network.js', '/physics.js',
+    '/physics-worker.js', '/bot.js', '/sw.js', '/manifest.json',
+    '/logo.png', '/olympic-rings.svg', '/ccc-final-png_orig.png',
+    '/icon-192.png', '/icon-512.png', '/badge-72.png',
+]);
+
 const httpServer = http.createServer((req, res) => {
     // Serve static files — strip query string FIRST, then check for root
-    let filePath = req.url.split('?')[0];
+    let filePath = '/';
+    try { filePath = decodeURIComponent((req.url || '/').split('?')[0]); } catch (_) { filePath = '/__bad__'; }
     if (filePath === '/') filePath = '/index.html';
-    const fullPath = path.join(PUBLIC_DIR, filePath);
 
-    // Security: prevent directory traversal
-    if (!fullPath.startsWith(PUBLIC_DIR)) {
-        res.writeHead(403);
-        res.end('Forbidden');
+    if (filePath === '/healthz') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok');
         return;
     }
+
+    if (!PUBLIC_FILES.has(filePath)) {
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+    }
+    const fullPath = path.join(PUBLIC_DIR, filePath);
 
     const ext = path.extname(fullPath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
@@ -137,7 +186,12 @@ const httpServer = http.createServer((req, res) => {
             }
             return;
         }
-        res.writeHead(200, { 'Content-Type': contentType });
+        const headers = { 'Content-Type': contentType };
+        // Code + service worker must revalidate so phones pick up new versions
+        if (ext === '.html' || ext === '.js' || ext === '.css' || ext === '.json') {
+            headers['Cache-Control'] = 'no-cache';
+        }
+        res.writeHead(200, headers);
         res.end(data);
     });
 });
@@ -168,60 +222,103 @@ function generateRoomCode() {
     return code;
 }
 
-function createRoom(hostWs, totalEnds) {
-    const code = generateRoomCode();
+// v130: Unique against in-memory rooms AND persisted games, so a live game
+// can never collide with (and overwrite) an existing My Games row.
+async function generateUniqueCode() {
+    for (let attempt = 0; attempt < 20; attempt++) {
+        const code = generateRoomCode();
+        if (!(await auth.gameCodeExists(code))) return code;
+    }
+    return generateRoomCode();
+}
+
+function newSeatToken() {
+    return uuidv4().replace(/-/g, '');
+}
+
+function blankRoomState(ends) {
+    return {
+        currentTeam: 'red',
+        phase: 'waiting',      // waiting | playing | throwing | finished
+        settledStones: [],     // [{team, x, y}] — authoritative stone positions
+        redThrown: 0,
+        yellowThrown: 0,
+        currentEnd: 1,
+        totalEnds: ends,
+        redScore: 0,
+        yellowScore: 0,
+        hammer: 'yellow',
+        endScores: [],
+        fgzProtectedStones: [],
+        throwInProgress: false,
+        lastThrowParams: null,
+        lastPreThrowStones: null,
+        lastThrowerTeam: null,
+        lastThrowId: null,
+        seq: 0,                // v130: bumped on every state change
+    };
+}
+
+function newRoomShell(code, ends) {
+    return {
+        code,
+        players: [null, null],  // index 0 = red, index 1 = yellow
+        sessions: [null, null], // cached session refs for resilient player info lookup
+        seatTokens: [null, null], // v130: secret per seat — proves "this is my seat" on rejoin
+        seatVisible: [true, true], // v130: client-reported page visibility
+        inactiveSince: [null, null], // v130: watchdog bookkeeping
+        awayNotified: [false, false],
+        guestDisconnectNotified: [false, false],
+        totalEnds: ends,
+        isAsync: false,
+        persisted: false,       // v130: has a DB row (both players signed in)
+        convertedFromLive: false,
+        redUserId: null,
+        yellowUserId: null,
+        state: blankRoomState(ends),
+        resultRecorded: false,
+        createdAt: Date.now(),
+        pushedKeys: new Set(),  // v130: de-dupe pushes per state version
+    };
+}
+
+function createRoom(hostWs, totalEnds, code) {
     // Validate totalEnds to one of the allowed values
     const allowedEnds = [4, 6, 8, 10];
     const ends = allowedEnds.includes(totalEnds) ? totalEnds : 4;
-    const room = {
-        code,
-        players: [hostWs, null], // index 0 = red (host), index 1 = yellow
-        sessions: [null, null],  // cached session refs for resilient player info lookup
-        totalEnds: ends,
-        state: {
-            currentTeam: 'red',
-            phase: 'waiting',      // waiting | playing | throwing | finished
-            settledStones: [],     // [{team, x, y}] — authoritative stone positions
-            redThrown: 0,
-            yellowThrown: 0,
-            currentEnd: 1,
-            totalEnds: ends,
-            redScore: 0,
-            yellowScore: 0,
-            hammer: 'yellow',
-            endScores: [],
-            fgzProtectedStones: [],
-            throwInProgress: false,
-            lastThrowParams: null,
-            lastPreThrowStones: null,
-        },
-        resultRecorded: false,   // prevent duplicate game result recording
-        createdAt: Date.now(),
-        disconnectTimers: [null, null],
-        pendingMessages: [[], []], // queued messages per slot when opponent is offline
-    };
-    rooms.set(code, room);
-    playerRooms.set(hostWs, code);
+    const room = newRoomShell(code || generateRoomCode(), ends);
+    room.players[0] = hostWs;
+    rooms.set(room.code, room);
+    playerRooms.set(hostWs, room.code);
     return room;
 }
 
-// v123: Hydrate a room from database (async multiplayer)
-async function hydrateRoom(gameCode) {
-    const row = await auth.loadGameState(gameCode);
-    if (!row) return null;
-    const room = {
-        code: row.game_code,
-        players: [null, null],
-        sessions: [null, null],
-        totalEnds: row.total_ends,
-        isAsync: true,
-        dbId: row.id,
-        redUserId: row.red_user_id,
-        yellowUserId: row.yellow_user_id,
-        state: {
+// v123: Hydrate a room from database. v130: live games too, de-duplicated so two
+// simultaneous rejoins can't create two copies of the same room.
+const hydrating = new Map(); // code -> Promise<room|null>
+function hydrateRoom(gameCode) {
+    if (rooms.has(gameCode)) return Promise.resolve(rooms.get(gameCode));
+    if (hydrating.has(gameCode)) return hydrating.get(gameCode);
+    const p = (async () => {
+        const row = await auth.loadGameState(gameCode);
+        if (!row) return null;
+        if (rooms.has(gameCode)) return rooms.get(gameCode);
+        const room = newRoomShell(row.game_code, row.total_ends || 4);
+        room.isAsync = row.mode !== 'live';
+        room.persisted = true;
+        room.dbId = row.id;
+        room.redUserId = row.red_user_id;
+        room.yellowUserId = row.yellow_user_id;
+        room.createdAt = row.created_at ? new Date(row.created_at).getTime() : Date.now();
+        const parse = (v, d) => {
+            if (v == null) return d;
+            if (typeof v === 'string') { try { return JSON.parse(v); } catch (_) { return d; } }
+            return v;
+        };
+        Object.assign(room.state, {
             currentTeam: row.current_team,
-            phase: row.phase === 'waiting' ? 'waiting' : 'playing',
-            settledStones: row.settled_stones || [],
+            phase: row.phase === 'waiting' ? 'waiting' : row.phase === 'finished' ? 'finished' : 'playing',
+            settledStones: parse(row.settled_stones, []),
             redThrown: row.red_thrown || 0,
             yellowThrown: row.yellow_thrown || 0,
             currentEnd: row.current_end || 1,
@@ -229,44 +326,43 @@ async function hydrateRoom(gameCode) {
             redScore: row.red_score || 0,
             yellowScore: row.yellow_score || 0,
             hammer: row.hammer || 'yellow',
-            endScores: row.end_scores || [],
-            fgzProtectedStones: row.fgz_protected_stones || [],
-            throwInProgress: false,
-            lastThrowParams: row.last_throw_params || null,
-            lastPreThrowStones: row.last_pre_throw_stones || null,
-        },
-        resultRecorded: false,
-        createdAt: row.created_at ? new Date(row.created_at).getTime() : Date.now(),
-        disconnectTimers: [null, null],
-        pendingMessages: [[], []],
-    };
-    rooms.set(gameCode, room);
-    return room;
+            endScores: parse(row.end_scores, []),
+            fgzProtectedStones: parse(row.fgz_protected_stones, []),
+            lastThrowParams: parse(row.last_throw_params, null),
+            lastPreThrowStones: parse(row.last_pre_throw_stones, null),
+            seq: row.seq || 0,
+        });
+        if (room.state.phase === 'finished') room.resultRecorded = true;
+        rooms.set(gameCode, room);
+        // v130: The server restarted in the middle of a throw — re-run it from the
+        // stored delivery so the game continues instead of losing the stone.
+        if (row.phase === 'throwing' && room.state.lastThrowParams) {
+            console.log(`[HYDRATE] Room ${gameCode} was mid-throw — resuming simulation`);
+            room.state.lastThrowerTeam = room.state.currentTeam;
+            runThrow(room, room.state.currentTeam, room.state.lastThrowParams,
+                room.state.lastPreThrowStones || room.state.settledStones);
+        }
+        return room;
+    })().finally(() => hydrating.delete(gameCode));
+    hydrating.set(gameCode, p);
+    return p;
 }
 
 function joinRoom(code, joinerWs) {
     const room = rooms.get(code.toUpperCase());
     if (!room) return { error: 'room_not_found' };
 
-    // v115h: Check if joiner is the same user as an existing player
-    // (e.g. creator clicking their own share link from a different tab/device)
+    // v115h: Same user as an existing player (e.g. clicked their own share link) → rejoin
     const joinerSession = playerSessions.get(joinerWs);
     if (joinerSession && joinerSession.userId) {
         for (let i = 0; i < 2; i++) {
-            const existingSession = playerSessions.get(room.players[i]) || room.sessions[i];
-            if (existingSession && existingSession.userId === joinerSession.userId) {
-                // Same user — swap their connection to this slot (treat as reconnect)
-                if (room.players[i] && room.players[i] !== joinerWs) {
-                    playerRooms.delete(room.players[i]);
-                }
-                room.players[i] = joinerWs;
-                playerRooms.set(joinerWs, code);
+            if (seatUserId(room, i) === joinerSession.userId) {
                 return { room, sameUser: true, slot: i };
             }
         }
     }
 
-    if (room.players[1] !== null) return { error: 'room_full' };
+    if (room.players[1] !== null || room.state.phase !== 'waiting') return { error: 'room_full' };
 
     room.players[1] = joinerWs;
     playerRooms.set(joinerWs, code);
@@ -277,51 +373,383 @@ async function startGame(room) {
     initFullGameState(room);
     room.state.totalEnds = room.totalEnds; // copy from room-level setting
     room.resultRecorded = false;
+    room.pushedKeys = new Set();
+    room.seatTokens = [newSeatToken(), newSeatToken()];
+    room.seatVisible = [true, true];
+    room.inactiveSince = [null, null];
+    room.awayNotified = [false, false];
+    room.guestDisconnectNotified = [false, false];
+    for (const p of room.players) if (p) p.lastMsgAt = Date.now();
 
     // Cache sessions in the room for resilient lookup
-    // (guards against race conditions where ws references change)
     room.sessions[0] = playerSessions.get(room.players[0]) || room.sessions[0];
     room.sessions[1] = playerSessions.get(room.players[1]) || room.sessions[1];
 
-    // Fetch player info for opponent display
-    let redInfo = await getPlayerInfo(room.players[0]);
-    let yellowInfo = await getPlayerInfo(room.players[1]);
+    // v130: Persist live games between two signed-in players so they survive
+    // app switches, server restarts, and can fall back to My Games.
+    const redUid = room.sessions[0] && room.sessions[0].userId;
+    const yellowUid = room.sessions[1] && room.sessions[1].userId;
+    if (!room.persisted && redUid && yellowUid && redUid !== yellowUid && db.isAvailable()) {
+        room.redUserId = redUid;
+        room.yellowUserId = yellowUid;
+        room.persisted = await auth.createLiveGame(room.code, redUid, yellowUid, room.totalEnds);
+    }
+    bumpSeq(room);
+    persistRoom(room);
 
-    // If either info is null, the session may not be registered yet
-    // (async race with token_login). Wait a moment and retry once.
-    if (!redInfo || !yellowInfo) {
-        console.log('[startGame] Missing player info — red:', !!redInfo, 'yellow:', !!yellowInfo, '— retrying in 500ms');
-        await new Promise(r => setTimeout(r, 500));
-        // Re-cache sessions after the delay
-        room.sessions[0] = playerSessions.get(room.players[0]) || room.sessions[0];
-        room.sessions[1] = playerSessions.get(room.players[1]) || room.sessions[1];
-        if (!redInfo) redInfo = await getPlayerInfo(room.players[0]);
-        if (!yellowInfo) yellowInfo = await getPlayerInfo(room.players[1]);
-        if (!redInfo || !yellowInfo) {
-            console.log('[startGame] STILL missing after retry — red:', !!redInfo, 'yellow:', !!yellowInfo);
+    // Fetch player info for opponent display
+    const redInfo = await getSeatInfo(room, 0);
+    const yellowInfo = await getSeatInfo(room, 1);
+
+    for (let idx = 0; idx < 2; idx++) {
+        send(room.players[idx], {
+            type: 'game_start',
+            yourTeam: idx === 0 ? 'red' : 'yellow',
+            opponent: idx === 0 ? yellowInfo : redInfo,
+            totalEnds: room.totalEnds || 6,
+            roomCode: room.code,
+            isAsync: room.isAsync,
+            seatToken: room.seatTokens[idx],
+            opponentOnline: true,
+            gameState: buildSnapshot(room, idx),
+        });
+    }
+
+    // Broadcast in_game presence to friends
+    if (redUid) broadcastPresenceToFriends(redUid, 'in_game');
+    if (yellowUid) broadcastPresenceToFriends(yellowUid, 'in_game');
+}
+
+// ============================================================
+// v130: ROOM HELPERS — one place for "who is in this seat",
+// snapshots, broadcasting, persistence and rejoin.
+// ============================================================
+function isOpen(ws) {
+    return !!ws && ws.readyState === WebSocket.OPEN;
+}
+
+function teamOf(idx) { return idx === 0 ? 'red' : 'yellow'; }
+function idxOf(team) { return team === 'red' ? 0 : 1; }
+
+function seatUserId(room, idx) {
+    const s = room.sessions[idx];
+    if (s && s.userId) return s.userId;
+    return (idx === 0 ? room.redUserId : room.yellowUserId) || null;
+}
+
+function seatUsername(room, idx) {
+    const s = (room.players[idx] && playerSessions.get(room.players[idx])) || room.sessions[idx];
+    return (s && s.username) || null;
+}
+
+// Seat is "active" = socket open, page visible, and heard from recently.
+function isSeatActive(room, idx) {
+    const ws = room.players[idx];
+    if (!isOpen(ws)) return false;
+    if (room.seatVisible[idx] === false) return false;
+    return Date.now() - (ws.lastMsgAt || 0) < ACTIVE_WINDOW_MS;
+}
+
+function bumpSeq(room) {
+    room.state.seq = (room.state.seq || 0) + 1;
+    return room.state.seq;
+}
+
+function buildSnapshot(room, idx) {
+    const s = room.state;
+    return {
+        seq: s.seq || 0,
+        epoch: SERVER_EPOCH,
+        phase: s.phase,
+        currentTeam: s.currentTeam,
+        settledStones: s.settledStones,
+        redThrown: s.redThrown,
+        yellowThrown: s.yellowThrown,
+        currentEnd: s.currentEnd,
+        totalEnds: s.totalEnds,
+        redScore: s.redScore,
+        yellowScore: s.yellowScore,
+        hammer: s.hammer,
+        endScores: s.endScores,
+        throwInProgress: !!s.throwInProgress,
+        liveStones: s.throwInProgress && s.liveStones
+            ? s.liveStones.map(st => ({ team: st.team, x: st.x, y: st.y, angle: st.angle, active: st.active, moving: st.moving }))
+            : null,
+        lastThrowParams: s.lastThrowParams,
+        lastPreThrowStones: s.lastPreThrowStones,
+        lastThrowerTeam: s.lastThrowerTeam || null,
+        mode: room.isAsync ? 'async' : 'live',
+        opponentOnline: idx === 0 || idx === 1 ? isOpen(room.players[1 - idx]) : undefined,
+        opponentActive: idx === 0 || idx === 1 ? isSeatActive(room, 1 - idx) : undefined,
+    };
+}
+
+function broadcastToRoom(room, msg) {
+    for (let i = 0; i < 2; i++) {
+        if (isOpen(room.players[i])) send(room.players[i], msg);
+    }
+}
+
+function persistRoom(room, opts) {
+    if (!room.persisted) return Promise.resolve();
+    return auth.persistGameState(room.code, room.state, room.redUserId, room.yellowUserId, {
+        mode: room.isAsync ? 'async' : 'live',
+        isMove: !!(opts && opts.isMove),
+    }).catch(err => console.error(`[PERSIST] room ${room.code}:`, err.message));
+}
+
+async function getSeatInfo(room, idx) {
+    const ws = room.players[idx];
+    if (ws) {
+        const info = await getPlayerInfo(ws);
+        if (info) return info;
+    }
+    const uid = seatUserId(room, idx);
+    if (uid) {
+        try {
+            const profile = await auth.getProfile(uid);
+            if (profile) {
+                return {
+                    username: profile.username,
+                    rank: profile.rank || auth.getRank(profile.rating || 1200),
+                    country: profile.country || '',
+                };
+            }
+        } catch (_) { /* not critical */ }
+        const name = seatUsername(room, idx);
+        if (name) return { username: name, rank: auth.getRank(1200), country: '' };
+    }
+    return null;
+}
+
+// Put `ws` into seat `slot`, evicting whatever socket was there (a zombie from
+// before an app switch, or the same user on another tab/device), then send the
+// full authoritative state. Never moves anyone into the other team's seat.
+async function rejoinSeat(ws, room, slot, session) {
+    const old = room.players[slot];
+    if (old && old !== ws) {
+        playerRooms.delete(old);
+        if (isOpen(old)) send(old, { type: 'seat_taken', code: room.code });
+    }
+    // Leaving any other room this socket was attached to
+    const prevCode = playerRooms.get(ws);
+    if (prevCode && prevCode !== room.code) {
+        const prevRoom = rooms.get(prevCode);
+        if (prevRoom) {
+            const pi = getPlayerIndex(prevRoom, ws);
+            if (pi !== -1) prevRoom.players[pi] = null;
         }
     }
 
-    send(room.players[0], {
-        type: 'game_start',
-        yourTeam: 'red',
-        opponent: yellowInfo,
-        totalEnds: room.totalEnds || 6,
+    room.players[slot] = ws;
+    playerRooms.set(ws, room.code);
+    room.seatVisible[slot] = true;
+    ws.lastMsgAt = Date.now();
+    const sess = session || playerSessions.get(ws) || room.sessions[slot];
+    if (sess) {
+        room.sessions[slot] = sess;
+        if (!playerSessions.get(ws)) playerSessions.set(ws, sess);
+        if (sess.userId) onlineUsers.set(sess.userId, ws);
+    }
+    if (!room.seatTokens[slot]) room.seatTokens[slot] = newSeatToken();
+    room.guestDisconnectNotified[slot] = false;
+
+    const team = teamOf(slot);
+    const opponentInfo = await getSeatInfo(room, 1 - slot);
+    if (room.players[slot] !== ws) return; // replaced again while we awaited
+
+    console.log(`[REJOIN] ${sess ? sess.username : 'guest'} -> room ${room.code} as ${team} seq=${room.state.seq} turn=${room.state.currentTeam} throwing=${room.state.throwInProgress}`);
+
+    send(ws, {
+        type: 'reconnected',
+        yourTeam: team,
+        gameState: buildSnapshot(room, slot),
+        opponent: opponentInfo,
+        opponentOnline: isOpen(room.players[1 - slot]) || onlineUsers.has(seatUserId(room, 1 - slot)),
+        isAsync: room.isAsync,
         roomCode: room.code,
-    });
-    send(room.players[1], {
-        type: 'game_start',
-        yourTeam: 'yellow',
-        opponent: redInfo,
-        totalEnds: room.totalEnds || 6,
-        roomCode: room.code,
+        seatToken: room.seatTokens[slot],
+        totalEnds: room.totalEnds,
     });
 
-    // Broadcast in_game presence to friends
-    const redSess = playerSessions.get(room.players[0]);
-    const yellowSess = playerSessions.get(room.players[1]);
-    if (redSess?.userId) broadcastPresenceToFriends(redSess.userId, 'in_game');
-    if (yellowSess?.userId) broadcastPresenceToFriends(yellowSess.userId, 'in_game');
+    const opp = room.players[1 - slot];
+    if (isOpen(opp)) {
+        const myInfo = await getSeatInfo(room, slot);
+        send(opp, { type: 'opponent_reconnected', opponent: myInfo });
+        send(opp, { type: 'opponent_presence', online: true });
+    }
+    room.awayNotified[slot] = false;
+    room.inactiveSince[slot] = null;
+    if (sess && sess.userId) broadcastPresenceToAsyncOpponents(sess.userId, true);
+}
+
+// Attach a signed-in joiner (yellow) to a waiting async game and start it for
+// both sides. Shared by join_async_game, join_room fallback and invite accept.
+async function attachJoinerToAsyncGame(ws, session, gameCode) {
+    const result = await auth.joinAsyncGame(gameCode, session.userId);
+    if (result.error) return { error: result.error };
+
+    let room = rooms.get(gameCode);
+    if (room) {
+        room.yellowUserId = session.userId;
+        room.state.phase = 'playing';
+    } else {
+        room = await hydrateRoom(gameCode);
+    }
+    if (!room) return { error: 'Game not found' };
+    room.persisted = true;
+    room.isAsync = true;
+    room.state.phase = 'playing';
+    room.seatTokens = [room.seatTokens[0] || newSeatToken(), newSeatToken()];
+
+    room.players[1] = ws;
+    room.sessions[1] = session;
+    playerRooms.set(ws, gameCode);
+    ws.lastMsgAt = Date.now();
+    bumpSeq(room);
+
+    // Find the creator's socket — they may be in the lobby, not attached to the room
+    let creatorWs = room.players[0];
+    if (!isOpen(creatorWs) && room.redUserId) {
+        const uWs = onlineUsers.get(room.redUserId);
+        creatorWs = isOpen(uWs) ? uWs : null;
+    }
+
+    const yellowInfo = await getSeatInfo(room, 1);
+    const redInfo = await getSeatInfo(room, 0);
+
+    send(ws, {
+        type: 'game_start', yourTeam: 'yellow', opponent: redInfo,
+        opponentOnline: !!creatorWs,
+        totalEnds: room.totalEnds || 4, roomCode: gameCode, isAsync: true,
+        seatToken: room.seatTokens[1], gameState: buildSnapshot(room, 1),
+    });
+
+    if (creatorWs) {
+        if (!playerRooms.has(creatorWs) || playerRooms.get(creatorWs) === gameCode) {
+            room.players[0] = creatorWs;
+            room.sessions[0] = playerSessions.get(creatorWs) || room.sessions[0];
+            playerRooms.set(creatorWs, gameCode);
+            creatorWs.lastMsgAt = Date.now();
+            send(creatorWs, {
+                type: 'game_start', yourTeam: 'red', opponent: yellowInfo,
+                opponentOnline: true,
+                totalEnds: room.totalEnds || 4, roomCode: gameCode, isAsync: true,
+                seatToken: room.seatTokens[0], gameState: buildSnapshot(room, 0),
+            });
+        }
+        send(creatorWs, { type: 'invite_accepted', username: session.username, gameCode });
+    }
+    if (!isSeatActive(room, 0) && room.redUserId) {
+        markPushed(room, 'join');
+        sendPushNotification(room.redUserId, 'Game on! 🥌',
+            `${session.username} joined your game — it's your turn.`, { gameCode, kind: 'turn' });
+    }
+
+    persistRoom(room);
+    console.log(`[ASYNC] ${session.username} joined game ${gameCode}`);
+    return { room };
+}
+
+// ============================================================
+// v130: TURN NOTIFICATIONS
+// ============================================================
+function markPushed(room, key) {
+    if (room.pushedKeys.has(key)) return false;
+    room.pushedKeys.add(key);
+    if (room.pushedKeys.size > 200) room.pushedKeys = new Set([...room.pushedKeys].slice(-50));
+    return true;
+}
+
+function scoreLine(room, idx) {
+    const mine = idx === 0 ? room.state.redScore : room.state.yellowScore;
+    const theirs = idx === 0 ? room.state.yellowScore : room.state.redScore;
+    if (mine > theirs) return `you're up ${mine}–${theirs}`;
+    if (mine < theirs) return `you're down ${mine}–${theirs}`;
+    return `tied ${mine}–${theirs}`;
+}
+
+// Push "your turn" to the seat whose turn it is, if they aren't looking at the
+// game right now. Sent at most once per state version.
+function maybePushTurn(room) {
+    const s = room.state;
+    if (s.phase !== 'playing' || s.throwInProgress) return;
+    const idx = idxOf(s.currentTeam);
+    if (isSeatActive(room, idx)) return;
+    const uid = seatUserId(room, idx);
+    if (!uid) return;
+    if (!markPushed(room, `turn:${s.seq}:${idx}`)) return;
+    const oppName = seatUsername(room, 1 - idx) || 'Your opponent';
+    const newEnd = (s.redThrown + s.yellowThrown) === 0;
+    const title = newEnd ? `New end — you throw first vs ${oppName}` : `Your turn vs ${oppName} 🥌`;
+    const body = `End ${s.currentEnd}/${s.totalEnds} · ${scoreLine(room, idx)}`;
+    console.log(`[PUSH] turn -> user ${uid} room ${room.code} seq=${s.seq}`);
+    sendPushNotification(uid, title, body, { gameCode: room.code, kind: 'turn', seq: s.seq });
+}
+
+function pushGameOver(room) {
+    for (let idx = 0; idx < 2; idx++) {
+        if (isSeatActive(room, idx)) continue;
+        const uid = seatUserId(room, idx);
+        if (!uid || !markPushed(room, `over:${idx}`)) continue;
+        const mine = idx === 0 ? room.state.redScore : room.state.yellowScore;
+        const theirs = idx === 0 ? room.state.yellowScore : room.state.redScore;
+        const oppName = seatUsername(room, 1 - idx) || 'your opponent';
+        const verdict = mine > theirs ? 'You won' : mine < theirs ? 'You lost' : 'Tied';
+        sendPushNotification(uid, `Game over vs ${oppName}`, `${verdict} ${mine}–${theirs}`,
+            { gameCode: room.code, kind: 'gameover' });
+    }
+}
+
+function recordRoomResult(room) {
+    if (room.resultRecorded) return;
+    room.resultRecorded = true;
+    const redUserId = seatUserId(room, 0);
+    const yellowUserId = seatUserId(room, 1);
+    if (!redUserId || !yellowUserId || redUserId === yellowUserId) return;
+    auth.recordGameResult(redUserId, yellowUserId, room.state.redScore, room.state.yellowScore, room.state.currentEnd)
+        .then(ratingResult => {
+            if (!ratingResult) return;
+            send(room.players[0], { type: 'rating_update', rank: ratingResult.red.rank });
+            send(room.players[1], { type: 'rating_update', rank: ratingResult.yellow.rank });
+        })
+        .catch(err => console.error('Game result recording error:', err));
+}
+
+// v130: A live game whose player left becomes a My Games (async) game instead
+// of dying. The staying player keeps playing; the absent player is notified.
+function convertToAsync(room, awayIdx, reason) {
+    if (room.isAsync || !room.persisted) return;
+    room.isAsync = true;
+    room.convertedFromLive = true;
+    persistRoom(room);
+    const awayName = seatUsername(room, awayIdx) || 'Your opponent';
+    console.log(`[MODE] room ${room.code} live -> async (${reason}, away=${teamOf(awayIdx)})`);
+    send(room.players[1 - awayIdx], {
+        type: 'game_mode_changed', mode: 'async', reason, awayTeam: teamOf(awayIdx), awayName,
+    });
+    send(room.players[awayIdx], { type: 'game_mode_changed', mode: 'async', reason, awayTeam: teamOf(awayIdx) });
+    const uid = seatUserId(room, awayIdx);
+    if (uid && room.state.phase === 'playing' && room.state.currentTeam !== teamOf(awayIdx)) {
+        if (markPushed(room, `moved:${awayIdx}:${room.state.seq}`)) {
+            const oppName = seatUsername(room, 1 - awayIdx) || 'Your opponent';
+            sendPushNotification(uid, `Your game vs ${oppName} is in My Games`,
+                `${oppName} is taking their turn — we'll tell you when it's yours.`,
+                { gameCode: room.code, kind: 'moved' });
+        }
+    }
+    maybePushTurn(room);
+}
+
+function maybeRevertToLive(room) {
+    if (!room.isAsync || !room.convertedFromLive) return;
+    if (room.state.phase === 'finished') return;
+    if (!isSeatActive(room, 0) || !isSeatActive(room, 1)) return;
+    room.isAsync = false;
+    room.convertedFromLive = false;
+    persistRoom(room);
+    console.log(`[MODE] room ${room.code} async -> live (both players back)`);
+    broadcastToRoom(room, { type: 'game_mode_changed', mode: 'live', reason: 'both_back' });
 }
 
 function getPlayerIndex(room, ws) {
@@ -502,9 +930,11 @@ function serverCalculateEndScore(settledStones) {
 }
 
 // Run server-side physics for a throw. Real-time tick loop for live sweeping.
-function runServerPhysics(room, throwParams, callback) {
+// v130: Crash-proof — a physics error, a stuck simulation (timeout) or the room
+// going away all end in exactly one finalize(); nothing can leave a room stuck
+// in "throwing" or crash the process.
+function runServerPhysics(room, throwParams, throwingTeam, callback) {
     const { aim, weight, spinDir, spinAmount, sweepLevel } = throwParams;
-    const throwingTeam = room.state.currentTeam;
 
     // Build stone array from current settled stones
     const stones = room.state.settledStones.map(s => ({
@@ -540,10 +970,11 @@ function runServerPhysics(room, throwParams, callback) {
     room.state.sweepTimeline = [{ step: 0, sweeping: initSweep !== 'none', level: initSweep }];
     room.state.simStepCount = 0;
 
-    const sweep = sweepLevel || 'none';
     let stepCount = 0;
     let syncAccumulator = 0;
-    const STEPS_PER_TICK = 12; // v114: 3x speed (12 steps per 16ms = 720Hz effective)
+    let finished = false;
+    const STEPS_PER_TICK = SIM_STEPS_PER_TICK; // v114: 3x speed (12 steps per 16ms = 720Hz effective)
+    const startedAt = Date.now();
 
     function checkOOB() {
         for (const stone of stones) {
@@ -557,6 +988,9 @@ function runServerPhysics(room, throwParams, callback) {
             if (Math.abs(stone.x) > S_HALF_W - S_STONE_R) {
                 stone.moving = false; stone.active = false; stone.fadeOut = 1.0;
             }
+            if (!Number.isFinite(stone.x) || !Number.isFinite(stone.y)) {
+                stone.moving = false; stone.active = false;
+            }
             // Hog line violation for delivered stone
             if (stone._isDelivered && !stone.moving && (stone.y - S_STONE_R) < S_POSITIONS.farHogLine) {
                 if (!stone.hasHitStone) {
@@ -567,71 +1001,208 @@ function runServerPhysics(room, throwParams, callback) {
         }
     }
 
-    const physicsInterval = setInterval(() => {
-        let anyMoving = false;
-        const currentSweep = room.state.liveSweepLevel || 'none';
-
-        for (let i = 0; i < STEPS_PER_TICK; i++) {
-            anyMoving = CurlingPhysics.simulate(stones, PHYSICS_DT, currentSweep);
-            stepCount++;
-            room.state.simStepCount = stepCount; // v127: expose for sweep_change timeline
+    function finalize(reason) {
+        if (finished) return;
+        finished = true;
+        clearInterval(physicsInterval);
+        delete room.state.physicsInterval;
+        if (reason !== 'settled') {
+            console.error(`[PHYSICS] room ${room.code} finalized early: ${reason}`);
+            for (const st of stones) { st.moving = false; st.vx = 0; st.vy = 0; st.omega = 0; }
             checkOOB();
-            if (!anyMoving) break;
         }
 
-        if (!anyMoving) {
-            // Physics settled
-            clearInterval(physicsInterval);
-            delete room.state.physicsInterval;
-
-            const delivered = stones[deliveredIdx];
-            const hogViolation = delivered ? delivered._hogViolation : false;
-            const fgzViolation = serverCheckFGZViolation(room, stones, deliveredIdx);
-
-            const finalStones = stones
-                .filter(s => s.active)
-                .map(s => ({ team: s.team, x: s.x, y: s.y, active: true }));
-
-            delete room.state.liveSweepLevel;
-            delete room.state.liveStones;
-            // v127: Keep sweepTimeline for throw_result, clean up simStepCount
-            delete room.state.simStepCount;
-
-            callback({
-                stones: finalStones,
-                hogViolation,
-                fgzViolation,
-                deliveredStoneActive: delivered ? delivered.active : false,
-                stepCount
-            });
-            return;
+        const delivered = stones[deliveredIdx];
+        const hogViolation = delivered ? delivered._hogViolation : false;
+        let fgzViolation = false;
+        try { fgzViolation = serverCheckFGZViolation(room, stones, deliveredIdx); } catch (e) {
+            console.error('[PHYSICS] FGZ check error:', e.message);
         }
 
-        // Broadcast sync occasionally (e.g. every 6 ticks = 100ms)
-        syncAccumulator++;
-        if (syncAccumulator >= 6) {
-            syncAccumulator = 0;
-            const syncData = {
-                type: 'sync_positions',
-                stones: stones.map(s => ({
-                    team: s.team,
-                    active: s.active,
-                    x: s.x,
-                    y: s.y,
-                    angle: s.angle,
-                    moving: s.moving
-                }))
-            };
-            if (room.players[0] && room.players[0].readyState === WebSocket.OPEN) {
-                send(room.players[0], syncData);
+        const finalStones = stones
+            .filter(s => s.active && Number.isFinite(s.x) && Number.isFinite(s.y))
+            .map(s => ({ team: s.team, x: s.x, y: s.y, active: true }));
+
+        delete room.state.liveSweepLevel;
+        delete room.state.liveStones;
+        delete room.state.simStepCount;
+
+        callback({
+            stones: finalStones,
+            hogViolation,
+            fgzViolation,
+            deliveredStoneActive: delivered ? delivered.active : false,
+            stepCount,
+            reason,
+        });
+    }
+
+    const physicsInterval = setInterval(() => {
+        try {
+            if (rooms.get(room.code) !== room) {
+                // Room was destroyed/replaced — stop quietly
+                finished = true;
+                clearInterval(physicsInterval);
+                return;
             }
-            if (room.players[1] && room.players[1].readyState === WebSocket.OPEN) {
-                send(room.players[1], syncData);
+            if (Date.now() - startedAt > THROW_TIMEOUT_MS) {
+                finalize('timeout');
+                return;
             }
+
+            let anyMoving = false;
+            const currentSweep = room.state.liveSweepLevel || 'none';
+
+            for (let i = 0; i < STEPS_PER_TICK; i++) {
+                anyMoving = CurlingPhysics.simulate(stones, PHYSICS_DT, currentSweep);
+                stepCount++;
+                room.state.simStepCount = stepCount; // v127: expose for sweep_change timeline
+                checkOOB();
+                if (!anyMoving) break;
+            }
+
+            if (!anyMoving) {
+                finalize('settled');
+                return;
+            }
+
+            // Broadcast sync occasionally (every 6 ticks ≈ 100ms)
+            syncAccumulator++;
+            if (syncAccumulator >= 6) {
+                syncAccumulator = 0;
+                broadcastToRoom(room, {
+                    type: 'sync_positions',
+                    seq: room.state.seq,
+                    stones: stones.map(s => ({
+                        team: s.team,
+                        active: s.active,
+                        x: s.x,
+                        y: s.y,
+                        angle: s.angle,
+                        moving: s.moving
+                    }))
+                });
+            }
+        } catch (err) {
+            console.error(`[PHYSICS] tick error (room ${room.code}):`, err);
+            try { finalize('error'); } catch (e2) { console.error('[PHYSICS] finalize error:', e2); }
         }
     }, 16);
 
     room.state.physicsInterval = physicsInterval;
+}
+
+// v130: Accept a throw: lock, record, persist, simulate. Caller has validated it.
+function startThrow(room, team, throwParams, throwId) {
+    const s = room.state;
+    s.throwInProgress = true;
+    s.phase = 'throwing';
+    s.lastThrowId = throwId || null;
+
+    // Save pre-throw stone snapshot for replay
+    const preThrowStones = s.settledStones.map(st => ({ team: st.team, x: st.x, y: st.y }));
+    s.lastPreThrowStones = preThrowStones;
+    s.lastThrowParams = throwParams;
+    s.lastThrowerTeam = team;
+
+    if (team === 'red') s.redThrown++; else s.yellowThrown++;
+
+    // Snapshot FGZ-protected stones BEFORE physics runs
+    serverSnapshotFGZ(room, team);
+    bumpSeq(room);
+    persistRoom(room, { isMove: true });
+
+    runThrow(room, team, throwParams, preThrowStones);
+    return preThrowStones;
+}
+
+function runThrow(room, team, throwParams, preThrowStones) {
+    const s = room.state;
+    s.throwInProgress = true;
+    s.phase = 'throwing';
+    const throwSeq = s.seq;
+    runServerPhysics(room, throwParams, team, (result) => {
+        onThrowSettled(room, team, throwParams, preThrowStones, result, throwSeq);
+    });
+}
+
+// Decide whose turn is next / whether the end (or game) is over.
+// Pure state update — the ONLY place the turn advances after a throw.
+function advanceTurnAfterSettle(room) {
+    const s = room.state;
+    if (s.redThrown >= 8 && s.yellowThrown >= 8) {
+        const endResult = serverEndOfEnd(room);
+        return { endResult, gameOver: endResult.gameOver };
+    }
+    s.currentTeam = s.currentTeam === 'red' ? 'yellow' : 'red';
+    if (s.currentTeam === 'red' && s.redThrown >= 8) s.currentTeam = 'yellow';
+    else if (s.currentTeam === 'yellow' && s.yellowThrown >= 8) s.currentTeam = 'red';
+    return { endResult: null, gameOver: false };
+}
+
+function onThrowSettled(room, team, throwParams, preThrowStones, result, throwSeq) {
+    const s = room.state;
+    if (rooms.get(room.code) !== room) {
+        console.log(`[THROW] Room ${room.code} gone during physics — discarding result`);
+        return;
+    }
+    if (!s.throwInProgress || s.seq !== throwSeq) {
+        console.warn(`[THROW] Stale settle ignored (room ${room.code} seq=${s.seq} throwSeq=${throwSeq})`);
+        return;
+    }
+
+    // Core state transition — kept small so it cannot half-apply
+    s.settledStones = result.stones;
+    s.throwInProgress = false;
+    s.phase = 'playing';
+    let endResult = null;
+    let gameOver = false;
+    try {
+        ({ endResult, gameOver } = advanceTurnAfterSettle(room));
+    } catch (err) {
+        console.error(`[THROW] advanceTurn error (room ${room.code}):`, err);
+    }
+    if (gameOver) s.phase = 'finished';
+    bumpSeq(room);
+
+    console.log(`[THROW SETTLED] ${team} -> stones=${result.stones.length} hog=${result.hogViolation} fgz=${result.fgzViolation} steps=${result.stepCount} next=${s.currentTeam} seq=${s.seq} (room ${room.code})`);
+
+    // Side effects — each isolated so one failure can't skip the others
+    const safe = (label, fn) => { try { fn(); } catch (e) { console.error(`[THROW] ${label} error:`, e); } };
+
+    safe('broadcast', () => {
+        broadcastToRoom(room, {
+            type: 'throw_result',
+            seq: s.seq,
+            epoch: SERVER_EPOCH,
+            phase: s.phase,
+            mode: room.isAsync ? 'async' : 'live',
+            stones: s.settledStones,
+            endStones: endResult ? result.stones : undefined,
+            currentTeam: s.currentTeam,
+            redThrown: s.redThrown,
+            yellowThrown: s.yellowThrown,
+            redScore: s.redScore,
+            yellowScore: s.yellowScore,
+            currentEnd: s.currentEnd,
+            totalEnds: s.totalEnds,
+            hammer: s.hammer,
+            endScores: s.endScores,
+            throwParams,
+            preThrowStones,
+            sweepTimeline: s.sweepTimeline || [],
+            hogViolation: result.hogViolation,
+            fgzViolation: result.fgzViolation,
+            throwerTeam: team,
+            endComplete: !!endResult,
+            gameOver,
+        });
+    });
+    delete s.sweepTimeline;
+
+    safe('record', () => { if (gameOver) recordRoomResult(room); });
+    safe('persist', () => { persistRoom(room, { isMove: true }); });
+    safe('notify', () => { if (gameOver) pushGameOver(room); else maybePushTurn(room); });
 }
 
 // Process end-of-end: score, check for game over, advance
@@ -675,6 +1246,7 @@ function serverEndOfEnd(room) {
     room.state.throwInProgress = false;
     room.state.lastThrowParams = null;
     room.state.lastPreThrowStones = null;
+    room.state.lastThrowerTeam = null;
 
     return { gameOver: false, result, extraEnd: room.state.currentEnd > room.totalEnds };
 }
@@ -769,150 +1341,126 @@ function removeFromQueue(ws) {
     if (idx !== -1) matchmakingQueue.splice(idx, 1);
 }
 
+function markUserOffline(userId) {
+    onlineUsers.delete(userId);
+    cleanupInvitesForUser(userId);
+    broadcastPresenceToFriends(userId, 'offline');
+    broadcastPresenceToAsyncOpponents(userId, false); // v128
+}
+
+// v130: A socket went away. Detach it from its seat (keeping the seat's
+// session so the player can rejoin) and let the room watchdog decide what the
+// opponent sees and who gets notified. Idempotent: close + error + heartbeat
+// may all call this for the same socket.
 function cleanupPlayer(ws) {
+    if (ws._cleanedUp) return;
+    ws._cleanedUp = true;
     removeFromQueue(ws);
 
     const session = playerSessions.get(ws);
-    const code = playerRooms.get(ws);
-
-    // If the player is NOT in a room, clean up fully (offline presence, etc.)
-    if (!code) {
-        if (session && session.userId) {
-            onlineUsers.delete(session.userId);
-            cleanupInvitesForUser(session.userId);
-            broadcastPresenceToFriends(session.userId, 'offline');
-            broadcastPresenceToAsyncOpponents(session.userId, false); // v128
-        }
-        playerSessions.delete(ws);
-        return;
-    }
-
-    const room = rooms.get(code);
-    if (!room) {
-        if (session && session.userId) {
-            onlineUsers.delete(session.userId);
-            cleanupInvitesForUser(session.userId);
-            broadcastPresenceToFriends(session.userId, 'offline');
-            broadcastPresenceToAsyncOpponents(session.userId, false); // v128
-        }
-        playerSessions.delete(ws);
-        playerRooms.delete(ws);
-        return;
-    }
-
-    const playerIdx = getPlayerIndex(room, ws);
-    if (playerIdx === -1) {
-        if (session && session.userId) {
-            onlineUsers.delete(session.userId);
-            broadcastPresenceToFriends(session.userId, 'offline');
-            broadcastPresenceToAsyncOpponents(session.userId, false); // v128
-        }
-        playerSessions.delete(ws);
-        playerRooms.delete(ws);
-        return;
-    }
-
-    // Player IS in a room — DON'T delete their session or presence yet.
-    // Keep room.sessions[idx] cached so reconnect can restore it.
-    // Only delete the ws->session mapping (ws is dead), but preserve the session data.
-    room.sessions[playerIdx] = session || room.sessions[playerIdx];
     playerSessions.delete(ws);
-    // DON'T delete from onlineUsers yet — wait for grace period to expire.
-    // This prevents the brief "offline" flash to friends during reconnect.
-
-    // DON'T notify the opponent immediately — give the player a 45-second
-    // grace period to reconnect (common when sending a text on mobile).
-    // If they reconnect within the grace window, the opponent never sees anything.
-    const opponent = getOpponent(room, ws);
-
-    room.players[playerIdx] = null;
+    const code = playerRooms.get(ws);
     playerRooms.delete(ws);
 
-    // v115b: If the disconnected player was the sweeper (throwing team) during a throw,
-    // reset sweep to 'none' so physics continues without sweep influence
-    if (room.state.throwInProgress) {
-        const disconnectedTeam = playerIdx === 0 ? 'red' : 'yellow';
-        if (disconnectedTeam === room.state.currentTeam) {
-            room.state.liveSweepLevel = 'none';
-        }
+    // Only mark the USER offline if this socket is still their current one —
+    // a late close from an old socket must not wipe out the new connection.
+    const isCurrentSocket = !!(session && session.userId && onlineUsers.get(session.userId) === ws);
+    if (isCurrentSocket) markUserOffline(session.userId);
+
+    const room = code ? rooms.get(code) : null;
+    if (!room) return;
+    const idx = getPlayerIndex(room, ws);
+    if (idx === -1) return;
+
+    room.sessions[idx] = session || room.sessions[idx];
+    room.players[idx] = null;
+    if (!room.inactiveSince[idx]) room.inactiveSince[idx] = Date.now();
+
+    // v115b: The thrower left mid-throw → their sweeping stops
+    if (room.state.throwInProgress && teamOf(idx) === room.state.currentTeam) {
+        room.state.liveSweepLevel = 'none';
     }
-
-    // v123: Async rooms — persist to DB, use eviction-only timer (game never dies)
-    if (room.isAsync) {
-        // Persist current state to DB immediately
-        auth.persistGameState(room.code, room.state, room.redUserId, room.yellowUserId)
-            .catch(err => console.error(`[ASYNC] Persist on disconnect error (room ${code}):`, err.message));
-
-        // v124b: Don't notify opponent for async games — player just left, game persists in DB
-        // They can come back hours later. No alarm needed.
-
-        // Broadcast offline to friends + async opponents
-        if (session && session.userId) {
-            broadcastPresenceToFriends(session.userId, 'offline');
-            broadcastPresenceToAsyncOpponents(session.userId, false); // v128
-        }
-
-        // 5-min eviction timer — just removes from memory (data safe in DB)
-        room.disconnectTimers[playerIdx] = setTimeout(() => {
-            if (room.players[playerIdx] !== null) return; // They reconnected
-
-            // Clean up user tracking
-            if (session && session.userId) {
-                onlineUsers.delete(session.userId);
-                cleanupInvitesForUser(session.userId);
-            }
-
-            // If both players are gone, evict room from memory
-            if (!room.players[0] && !room.players[1]) {
-                rooms.delete(code);
-                console.log(`[ASYNC] Evicted room ${code} from memory (both players offline)`);
-            }
-        }, 300000); // 5 minutes
-
-        return;
-    }
-
-    // Grace timer: after 45s, THEN tell opponent about the disconnect
-    room.disconnectTimers[playerIdx] = setTimeout(() => {
-        // Check if the player has already reconnected during grace period
-        if (room.players[playerIdx] !== null) return; // They're back!
-
-        if (opponent && opponent.readyState === WebSocket.OPEN) {
-            send(opponent, { type: 'opponent_disconnected' });
-        }
-
-        // NOW broadcast offline to friends + async opponents (grace period expired without reconnect)
-        if (session && session.userId) {
-            broadcastPresenceToFriends(session.userId, 'offline');
-            broadcastPresenceToAsyncOpponents(session.userId, false); // v128
-        }
-
-        // Now start the 5-minute hard timer for room destruction
-        room.disconnectTimers[playerIdx] = setTimeout(() => {
-            // Check again — they may have reconnected after the notification
-            if (room.players[playerIdx] !== null) return;
-
-            // Clean up fully — player gave up
-            if (session && session.userId) {
-                onlineUsers.delete(session.userId);
-                cleanupInvitesForUser(session.userId);
-            }
-
-            if (opponent && opponent.readyState === WebSocket.OPEN) {
-                send(opponent, { type: 'opponent_left' });
-                playerRooms.delete(opponent);
-            }
-            rooms.delete(code);
-        }, 300000); // 5 minutes after grace period
-    }, 45000); // 45 second grace period
+    if (room.persisted) persistRoom(room);
+    console.log(`[DISCONNECT] room ${code} seat ${teamOf(idx)} (${session ? session.username : 'guest'})`);
 }
+
+// v130: ROOM WATCHDOG — single periodic pass that owns every "someone is away"
+// decision: opponent presence, turn push, live→async, guest timeouts, eviction.
+function watchRoom(room, now) {
+    const s = room.state;
+    if (s.phase === 'waiting') return;
+
+    for (let idx = 0; idx < 2; idx++) {
+        const active = isSeatActive(room, idx);
+        if (active) {
+            room.inactiveSince[idx] = null;
+            if (room.awayNotified[idx]) {
+                room.awayNotified[idx] = false;
+                send(room.players[1 - idx], { type: 'opponent_presence', online: true });
+            }
+            continue;
+        }
+        if (!room.inactiveSince[idx]) room.inactiveSince[idx] = now;
+        const awayFor = now - room.inactiveSince[idx];
+
+        if (s.phase === 'finished') continue;
+
+        if (!room.persisted) {
+            // Guest game (no accounts → no push, no My Games): classic grace period
+            if (room.players[idx] === null) {
+                if (awayFor >= GUEST_GRACE_MS && !room.guestDisconnectNotified[idx]) {
+                    room.guestDisconnectNotified[idx] = true;
+                    send(room.players[1 - idx], { type: 'opponent_disconnected' });
+                }
+                if (awayFor >= GUEST_GRACE_MS + GUEST_LEAVE_MS) {
+                    const opp = room.players[1 - idx];
+                    if (isOpen(opp)) send(opp, { type: 'opponent_left' });
+                    destroyRoom(room.code);
+                    return;
+                }
+            }
+            continue;
+        }
+
+        if (awayFor >= AWAY_NOTIFY_MS && !room.awayNotified[idx]) {
+            room.awayNotified[idx] = true;
+            send(room.players[1 - idx], { type: 'opponent_presence', online: false });
+        }
+        if (awayFor >= AWAY_PUSH_MS) maybePushTurn(room);
+        if (awayFor >= ABANDON_MS && !room.isAsync && isSeatActive(room, 1 - idx)) {
+            convertToAsync(room, idx, 'opponent_away');
+        }
+    }
+
+    maybeRevertToLive(room);
+
+    // Drop idle persisted rooms from memory (state is safe in the DB)
+    if (room.persisted && !s.throwInProgress && !room.players[0] && !room.players[1]) {
+        const since = Math.min(room.inactiveSince[0] || now, room.inactiveSince[1] || now);
+        if (now - since >= EVICT_MS) {
+            persistRoom(room).finally(() => {
+                if (rooms.get(room.code) === room && !room.players[0] && !room.players[1]) {
+                    rooms.delete(room.code);
+                    console.log(`[EVICT] room ${room.code} (both players away)`);
+                }
+            });
+        }
+    }
+}
+
+const watchdogInterval = setInterval(() => {
+    const now = Date.now();
+    for (const room of [...rooms.values()]) {
+        try { watchRoom(room, now); } catch (e) { console.error(`[WATCHDOG] room ${room.code}:`, e); }
+    }
+}, WATCHDOG_MS);
 
 function destroyRoom(code) {
     const room = rooms.get(code);
     if (!room) return;
 
+    if (room.state.physicsInterval) clearInterval(room.state.physicsInterval);
     for (let i = 0; i < 2; i++) {
-        if (room.disconnectTimers[i]) clearTimeout(room.disconnectTimers[i]);
         if (room.players[i]) playerRooms.delete(room.players[i]);
     }
     rooms.delete(code);
@@ -937,18 +1485,57 @@ async function handleMessage(ws, message) {
 
     switch (data.type) {
         case 'ping': {
-            // v112: Include full authoritative state so client can sync after tab switch
+            // v130: pong carries the state version so the client can tell if it missed anything
             const pingCode = playerRooms.get(ws);
             const pingRoom = pingCode ? rooms.get(pingCode) : null;
-            if (pingRoom) {
+            if (pingRoom && getPlayerIndex(pingRoom, ws) !== -1) {
                 send(ws, {
                     type: 'pong',
+                    inRoom: pingRoom.code,
+                    seq: pingRoom.state.seq || 0,
+                    epoch: SERVER_EPOCH,
                     currentTeam: pingRoom.state.currentTeam,
                     throwInProgress: pingRoom.state.throwInProgress,
                 });
             } else {
-                send(ws, { type: 'pong' });
+                send(ws, { type: 'pong', inRoom: null, epoch: SERVER_EPOCH });
             }
+            break;
+        }
+
+        // v130: Client page visibility (app switched / screen locked / back)
+        case 'presence': {
+            const code = playerRooms.get(ws);
+            const room = code ? rooms.get(code) : null;
+            if (!room) break;
+            const idx = getPlayerIndex(room, ws);
+            if (idx === -1) break;
+            room.seatVisible[idx] = data.visible !== false;
+            if (room.seatVisible[idx]) {
+                watchRoom(room, Date.now());
+            } else if (!room.inactiveSince[idx]) {
+                room.inactiveSince[idx] = Date.now();
+            }
+            break;
+        }
+
+        // v130: Full authoritative snapshot on demand (tab return, sync button, missed result)
+        case 'get_state': {
+            const code = playerRooms.get(ws);
+            const room = code ? rooms.get(code) : null;
+            const idx = room ? getPlayerIndex(room, ws) : -1;
+            if (!room || idx === -1) {
+                send(ws, { type: 'state', inRoom: false });
+                break;
+            }
+            send(ws, {
+                type: 'state',
+                inRoom: true,
+                roomCode: room.code,
+                yourTeam: teamOf(idx),
+                isAsync: room.isAsync,
+                gameState: buildSnapshot(room, idx),
+            });
             break;
         }
 
@@ -988,7 +1575,7 @@ async function handleMessage(ws, message) {
         }
 
         case 'token_login': {
-            const session = auth.getSession(data.token);
+            const session = await auth.getSession(data.token);
             if (!session) {
                 send(ws, { type: 'auth_error', error: 'Session expired' });
             } else {
@@ -1125,117 +1712,47 @@ async function handleMessage(ws, message) {
             break;
         }
 
-        case 'resume_game': {
-            const session = playerSessions.get(ws);
-            if (!session || !db.isAvailable()) { send(ws, { type: 'reconnect_failed' }); break; }
+        // v130: ONE rejoin path for live + async games, page reloads, app switches,
+        // push deep-links and server restarts. The seat is identified by the signed-in
+        // user or by the secret seatToken — never by "whichever slot is empty".
+        case 'resume_game':
+        case 'reconnect': {
             const gameCode = (data.code || '').toUpperCase();
-
+            let session = playerSessions.get(ws);
+            if (!session && data.authToken) {
+                session = await auth.getSession(data.authToken);
+                if (session) {
+                    playerSessions.set(ws, session);
+                    onlineUsers.set(session.userId, ws);
+                }
+            }
             try {
-                // Get room from memory or hydrate from DB
                 let room = rooms.get(gameCode);
+                if (!room && db.isAvailable()) room = await hydrateRoom(gameCode);
                 if (!room) {
-                    room = await hydrateRoom(gameCode);
-                }
-                if (!room) {
-                    send(ws, { type: 'reconnect_failed' });
+                    send(ws, { type: 'reconnect_failed', reason: 'not_found', code: gameCode });
                     break;
                 }
 
-                // Determine which slot this user belongs to
                 let slot = -1;
-                if (room.redUserId === session.userId) slot = 0;
-                else if (room.yellowUserId === session.userId) slot = 1;
-
+                if (session && session.userId) {
+                    if (seatUserId(room, 0) === session.userId) slot = 0;
+                    else if (seatUserId(room, 1) === session.userId) slot = 1;
+                }
+                if (slot === -1 && data.seatToken) {
+                    if (room.seatTokens[0] && room.seatTokens[0] === data.seatToken) slot = 0;
+                    else if (room.seatTokens[1] && room.seatTokens[1] === data.seatToken) slot = 1;
+                }
                 if (slot === -1) {
-                    send(ws, { type: 'reconnect_failed' });
+                    console.log(`[REJOIN] refused for room ${gameCode} (no matching user/seat token)`);
+                    send(ws, { type: 'reconnect_failed', reason: 'not_your_game', code: gameCode });
                     break;
                 }
-
-                // If old ws is still there, clean it up
-                if (room.players[slot] && room.players[slot] !== ws) {
-                    playerRooms.delete(room.players[slot]);
-                    playerSessions.delete(room.players[slot]);
-                }
-
-                // Cancel any disconnect timers
-                if (room.disconnectTimers[slot]) {
-                    clearTimeout(room.disconnectTimers[slot]);
-                    room.disconnectTimers[slot] = null;
-                }
-
-                // Attach ws to room
-                room.players[slot] = ws;
-                room.sessions[slot] = session;
-                playerRooms.set(ws, gameCode);
-
-                const team = slot === 0 ? 'red' : 'yellow';
-
-                // Get opponent info (may be offline)
-                const opponentWs = getOpponent(room, ws);
-                let opponentInfo = null;
-                if (opponentWs && opponentWs.readyState === WebSocket.OPEN) {
-                    opponentInfo = await getPlayerInfo(opponentWs);
-                } else {
-                    // Opponent offline — get info from DB
-                    const oppUserId = slot === 0 ? room.yellowUserId : room.redUserId;
-                    if (oppUserId) {
-                        try {
-                            const profile = await auth.getProfile(oppUserId);
-                            if (profile) {
-                                opponentInfo = {
-                                    username: profile.username,
-                                    rank: profile.rank || auth.getRank(profile.rating || 1200),
-                                    country: profile.country || '',
-                                };
-                            }
-                        } catch (e) { /* opponent info not critical */ }
-                    }
-                }
-
-                console.log(`[ASYNC RESUME] ${session.username} resumed game ${gameCode} as ${team}: currentTeam=${room.state.currentTeam} stones=${room.state.settledStones.length}`);
-
-                // Send reconnected payload (same format as reconnect handler)
-                send(ws, {
-                    type: 'reconnected',
-                    yourTeam: team,
-                    gameState: {
-                        currentTeam: room.state.currentTeam,
-                        settledStones: room.state.settledStones,
-                        redThrown: room.state.redThrown,
-                        yellowThrown: room.state.yellowThrown,
-                        currentEnd: room.state.currentEnd,
-                        totalEnds: room.state.totalEnds,
-                        redScore: room.state.redScore,
-                        yellowScore: room.state.yellowScore,
-                        hammer: room.state.hammer,
-                        endScores: room.state.endScores,
-                        throwInProgress: room.state.throwInProgress,
-                        lastThrowParams: room.state.lastThrowParams,
-                        lastPreThrowStones: room.state.lastPreThrowStones,
-                    },
-                    opponent: opponentInfo,
-                    opponentOnline: !!(opponentWs && opponentWs.readyState === WebSocket.OPEN)
-                        || onlineUsers.has(slot === 0 ? room.yellowUserId : room.redUserId), // v128
-                    isAsync: true,
-                    roomCode: gameCode,
-                });
-
-                // Clear any queued messages
-                room.pendingMessages[slot] = [];
-
-                // Notify opponent if online
-                if (opponentWs && opponentWs.readyState === WebSocket.OPEN) {
-                    await new Promise(r => setTimeout(r, 300));
-                    const myInfo = await getPlayerInfo(ws);
-                    send(opponentWs, { type: 'opponent_reconnected', opponent: myInfo });
-                    send(opponentWs, { type: 'opponent_presence', online: true }); // v128
-                }
-
-                // v128: Broadcast presence to all async game opponents (not just this room)
-                broadcastPresenceToAsyncOpponents(session.userId, true);
+                await rejoinSeat(ws, room, slot, session);
+                watchRoom(room, Date.now());
             } catch (e) {
-                console.error('Resume game error:', e.message);
-                send(ws, { type: 'reconnect_failed' });
+                console.error('Rejoin error:', e);
+                send(ws, { type: 'reconnect_failed', reason: 'error', code: gameCode });
             }
             break;
         }
@@ -1244,110 +1761,9 @@ async function handleMessage(ws, message) {
             const session = playerSessions.get(ws);
             if (!session || !db.isAvailable()) { send(ws, { type: 'auth_error', error: 'Not logged in' }); break; }
             const gameCode = (data.code || '').toUpperCase();
-
             try {
-                // Try to join in DB first (validates game exists, is waiting, not own game)
-                const result = await auth.joinAsyncGame(gameCode, session.userId);
-                if (result.error) {
-                    send(ws, { type: 'auth_error', error: result.error });
-                    break;
-                }
-
-                // Get or hydrate room in memory
-                let room = rooms.get(gameCode);
-                if (room) {
-                    // Update existing in-memory room
-                    room.yellowUserId = session.userId;
-                    room.state.phase = 'playing';
-                } else {
-                    // Hydrate from DB (will have phase='playing' since we just updated it)
-                    room = await hydrateRoom(gameCode);
-                }
-                if (!room) {
-                    send(ws, { type: 'auth_error', error: 'Game not found' });
-                    break;
-                }
-
-                // Attach yellow player
-                room.players[1] = ws;
-                room.sessions[1] = session;
-                playerRooms.set(ws, gameCode);
-
-                // Get player info for both sides
-                const yellowInfo = await getPlayerInfo(ws);
-                let redInfo = null;
-                const redWs = room.players[0];
-                if (redWs && redWs.readyState === WebSocket.OPEN) {
-                    redInfo = await getPlayerInfo(redWs);
-                } else if (room.redUserId) {
-                    // Red offline — get from DB
-                    try {
-                        const profile = await auth.getProfile(room.redUserId);
-                        if (profile) {
-                            redInfo = {
-                                username: profile.username,
-                                rank: profile.rank || auth.getRank(profile.rating || 1200),
-                                country: profile.country || '',
-                            };
-                        }
-                    } catch (e) { /* red info not critical */ }
-                }
-
-                // Send game_start to yellow (joiner)
-                send(ws, {
-                    type: 'game_start',
-                    yourTeam: 'yellow',
-                    opponent: redInfo,
-                    opponentOnline: !!(redWs && redWs.readyState === WebSocket.OPEN)
-                        || (room.redUserId ? onlineUsers.has(room.redUserId) : false), // v128
-                    totalEnds: room.totalEnds || 4,
-                    roomCode: gameCode,
-                    isAsync: true,
-                });
-
-                // Notify red if online, otherwise push
-                // v127c: Find creator's active WS — they may be in the lobby
-                // (not attached to this room) so room.players[0] could be null
-                let creatorWs = redWs;
-                if ((!creatorWs || creatorWs.readyState !== WebSocket.OPEN) && room.redUserId) {
-                    for (const [clientWs, sess] of playerSessions) {
-                        if (sess.userId === room.redUserId && clientWs.readyState === WebSocket.OPEN) {
-                            creatorWs = clientWs;
-                            break;
-                        }
-                    }
-                }
-
-                if (creatorWs && creatorWs.readyState === WebSocket.OPEN) {
-                    send(creatorWs, {
-                        type: 'game_start',
-                        yourTeam: 'red',
-                        opponent: yellowInfo,
-                        opponentOnline: true, // v128: joiner is obviously online
-                        totalEnds: room.totalEnds || 4,
-                        roomCode: gameCode,
-                        isAsync: true,
-                    });
-                    // v127c: Tell creator so their My Games list refreshes + toast
-                    send(creatorWs, {
-                        type: 'invite_accepted',
-                        username: session.username,
-                        gameCode,
-                    });
-                    // Also attach them to the room now
-                    room.players[0] = creatorWs;
-                    room.sessions[0] = playerSessions.get(creatorWs);
-                    playerRooms.set(creatorWs, gameCode);
-                } else if (room.redUserId) {
-                    sendPushNotification(room.redUserId, "Game On!",
-                        `${session.username} joined your game! It's your turn.`, { gameCode });
-                }
-
-                // Persist updated state
-                auth.persistGameState(room.code, room.state, room.redUserId, room.yellowUserId)
-                    .catch(err => console.error(`[ASYNC] Persist after join error:`, err.message));
-
-                console.log(`[ASYNC] ${session.username} joined game ${gameCode}`);
+                const result = await attachJoinerToAsyncGame(ws, session, gameCode);
+                if (result.error) send(ws, { type: 'auth_error', error: result.error });
             } catch (e) {
                 console.error('Join async game error:', e.message);
                 send(ws, { type: 'auth_error', error: 'Failed to join game' });
@@ -1357,52 +1773,25 @@ async function handleMessage(ws, message) {
 
         case 'leave_current_game': {
             const code = playerRooms.get(ws);
-            if (!code) { send(ws, { type: 'game_left' }); break; }
-
-            const room = rooms.get(code);
-            if (!room) {
-                playerRooms.delete(ws);
-                send(ws, { type: 'game_left' });
-                break;
-            }
-
-            const playerIdx = getPlayerIndex(room, ws);
-            if (playerIdx === -1) {
-                playerRooms.delete(ws);
-                send(ws, { type: 'game_left' });
-                break;
-            }
-
-            // Remove player from room (but keep WebSocket connection alive)
-            room.players[playerIdx] = null;
+            const room = code ? rooms.get(code) : null;
             playerRooms.delete(ws);
-
-            if (room.isAsync) {
-                // Persist state to DB
-                auth.persistGameState(room.code, room.state, room.redUserId, room.yellowUserId)
-                    .catch(err => console.error(`[ASYNC] Persist on leave error:`, err.message));
-
-                // Tell opponent player left the view (not the game)
-                const opponent = getOpponent(room, ws);
-                if (opponent && opponent.readyState === WebSocket.OPEN) {
-                    send(opponent, { type: 'opponent_disconnected' });
-                }
-
-                // Start eviction timer if both offline
-                room.disconnectTimers[playerIdx] = setTimeout(() => {
-                    if (room.players[playerIdx] !== null) return;
-                    if (!room.players[0] && !room.players[1]) {
-                        rooms.delete(code);
-                        console.log(`[ASYNC] Evicted room ${code} from memory after leave`);
+            if (room) {
+                const playerIdx = getPlayerIndex(room, ws);
+                if (playerIdx !== -1) {
+                    room.players[playerIdx] = null;
+                    room.inactiveSince[playerIdx] = Date.now();
+                    if (room.persisted) {
+                        persistRoom(room);
+                        // Stepping back to My Games from a live game → it continues as async
+                        if (!room.isAsync && room.state.phase !== 'finished') convertToAsync(room, playerIdx, 'left');
+                        else send(room.players[1 - playerIdx], { type: 'opponent_presence', online: false });
                     }
-                }, 300000); // 5 min
+                }
             }
-
             send(ws, { type: 'game_left' });
             break;
         }
 
-        // v125b: Cancel a waiting game — no result, no rating impact
         case 'cancel_game': {
             const session = playerSessions.get(ws);
             if (!session || !db.isAvailable()) { send(ws, { type: 'auth_error', error: 'Not logged in' }); break; }
@@ -1467,6 +1856,8 @@ async function handleMessage(ws, message) {
                 const room = rooms.get(gameCode);
                 if (room) {
                     room.state.phase = 'finished';
+                    room.resultRecorded = true;
+                    bumpSeq(room);
                     const playerIdx = getPlayerIndex(room, ws);
                     const opponent = getOpponent(room, ws);
                     if (opponent && opponent.readyState === WebSocket.OPEN) {
@@ -1837,7 +2228,7 @@ async function handleMessage(ws, message) {
                         cleanupInvitesForUser(session.userId);
                         cleanupInvitesForUser(toUserId);
                         const [red, yellow] = Math.random() < 0.5 ? [ws, toWs] : [toWs, ws];
-                        const room = createRoom(red);
+                        const room = createRoom(red, undefined, await generateUniqueCode());
                         room.players[1] = yellow;
                         playerRooms.set(yellow, room.code);
                         await startGame(room);
@@ -1900,77 +2291,13 @@ async function handleMessage(ws, message) {
             if (invite.gameCode) {
                 pendingInvites.delete(data.inviteId);
                 try {
-                    const asyncResult = await auth.joinAsyncGame(invite.gameCode, session.userId);
-                    if (asyncResult.error) {
-                        send(ws, { type: 'game_invite_error', error: asyncResult.error });
-                        break;
-                    }
-
-                    // Hydrate + attach yellow (same logic as join_async_game handler)
-                    let room = rooms.get(invite.gameCode);
-                    if (room) {
-                        room.yellowUserId = session.userId;
-                        room.state.phase = 'playing';
-                    } else {
-                        room = await hydrateRoom(invite.gameCode);
-                    }
-                    if (!room) {
-                        send(ws, { type: 'game_invite_error', error: 'Game not found' });
-                        break;
-                    }
-
-                    room.players[1] = ws;
-                    room.sessions[1] = session;
-                    playerRooms.set(ws, invite.gameCode);
-
-                    const yellowInfo = await getPlayerInfo(ws);
-                    let redInfo = null;
-                    const redWs = room.players[0];
-                    if (redWs && redWs.readyState === WebSocket.OPEN) {
-                        redInfo = await getPlayerInfo(redWs);
-                    } else if (room.redUserId) {
-                        try {
-                            const profile = await auth.getProfile(room.redUserId);
-                            if (profile) {
-                                redInfo = {
-                                    username: profile.username,
-                                    rank: profile.rank || auth.getRank(profile.rating || 1200),
-                                    country: profile.country || '',
-                                };
-                            }
-                        } catch (e) { /* red info not critical */ }
-                    }
-
-                    // Send game_start to yellow (accepter)
-                    send(ws, {
-                        type: 'game_start', yourTeam: 'yellow', opponent: redInfo,
-                        opponentOnline: !!(redWs && redWs.readyState === WebSocket.OPEN)
-                            || (room.redUserId ? onlineUsers.has(room.redUserId) : false),
-                        totalEnds: room.totalEnds || 4, roomCode: invite.gameCode, isAsync: true,
-                    });
-
-                    // Notify red if online, otherwise push
-                    if (redWs && redWs.readyState === WebSocket.OPEN) {
-                        send(redWs, {
-                            type: 'game_start', yourTeam: 'red', opponent: yellowInfo,
-                            opponentOnline: true,
-                            totalEnds: room.totalEnds || 4, roomCode: invite.gameCode, isAsync: true,
-                        });
-                    } else if (room.redUserId) {
-                        sendPushNotification(room.redUserId, "Game On!",
-                            `${session.username} joined your game! It's your turn.`, { gameCode: invite.gameCode });
-                    }
-
-                    auth.persistGameState(room.code, room.state, room.redUserId, room.yellowUserId)
-                        .catch(err => console.error('[ASYNC] Persist error after invite accept:', err.message));
-
-                    console.log(`[ASYNC] Player ${session.username} joined async game ${invite.gameCode} via invite accept`);
-                    break;
+                    const r = await attachJoinerToAsyncGame(ws, session, invite.gameCode);
+                    if (r.error) send(ws, { type: 'game_invite_error', error: r.error });
                 } catch (e) {
                     console.error('[ASYNC] Accept invite error:', e.message);
                     send(ws, { type: 'game_invite_error', error: 'Failed to join game' });
-                    break;
                 }
+                break;
             }
 
             // Real-time invite accept — existing logic
@@ -1995,7 +2322,7 @@ async function handleMessage(ws, message) {
             cleanupInvitesForUser(invite.fromUserId);
             // Create game — randomly assign teams
             const [red, yellow] = Math.random() < 0.5 ? [fromWs, ws] : [ws, fromWs];
-            const room = createRoom(red);
+            const room = createRoom(red, undefined, await generateUniqueCode());
             room.players[1] = yellow;
             playerRooms.set(yellow, room.code);
             await startGame(room);
@@ -2026,7 +2353,7 @@ async function handleMessage(ws, message) {
 
         // ---- LOBBY ----
         case 'create_room': {
-            const room = createRoom(ws, data.totalEnds);
+            const room = createRoom(ws, data.totalEnds, await generateUniqueCode());
             send(ws, { type: 'room_created', code: room.code });
             break;
         }
@@ -2035,106 +2362,36 @@ async function handleMessage(ws, message) {
             const code = (data.code || '').toUpperCase();
             const result = joinRoom(code, ws);
             if (result.error) {
-                // v123b: Before returning room_not_found, check async games in DB
+                // v123b: Not a live room — maybe it's a waiting async game in the DB
                 if (result.error === 'room_not_found' && db.isAvailable()) {
                     const session = playerSessions.get(ws);
                     if (session && session.userId) {
                         try {
-                            const asyncResult = await auth.joinAsyncGame(code, session.userId);
-                            if (!asyncResult.error) {
-                                // Hydrate room, attach yellow, send game_start, push notify red
-                                let room = rooms.get(code);
-                                if (room) {
-                                    room.yellowUserId = session.userId;
-                                    room.state.phase = 'playing';
-                                } else {
-                                    room = await hydrateRoom(code);
-                                }
-                                if (!room) { send(ws, { type: 'room_not_found', code }); break; }
-
-                                // Attach yellow player
-                                room.players[1] = ws;
-                                room.sessions[1] = session;
-                                playerRooms.set(ws, code);
-
-                                // Get player info for both sides
-                                const yellowInfo = await getPlayerInfo(ws);
-                                let redInfo = null;
-                                const redWs = room.players[0];
-                                if (redWs && redWs.readyState === WebSocket.OPEN) {
-                                    redInfo = await getPlayerInfo(redWs);
-                                } else if (room.redUserId) {
-                                    try {
-                                        const profile = await auth.getProfile(room.redUserId);
-                                        if (profile) {
-                                            redInfo = {
-                                                username: profile.username,
-                                                rank: profile.rank || auth.getRank(profile.rating || 1200),
-                                                country: profile.country || '',
-                                            };
-                                        }
-                                    } catch (e) { /* red info not critical */ }
-                                }
-
-                                // Send game_start to yellow (joiner)
-                                send(ws, {
-                                    type: 'game_start',
-                                    yourTeam: 'yellow',
-                                    opponent: redInfo,
-                                    totalEnds: room.totalEnds || 4,
-                                    roomCode: code,
-                                    isAsync: true,
-                                });
-
-                                // Notify red if online, otherwise push
-                                if (redWs && redWs.readyState === WebSocket.OPEN) {
-                                    send(redWs, {
-                                        type: 'game_start',
-                                        yourTeam: 'red',
-                                        opponent: yellowInfo,
-                                        totalEnds: room.totalEnds || 4,
-                                        roomCode: code,
-                                        isAsync: true,
-                                    });
-                                } else if (room.redUserId) {
-                                    sendPushNotification(room.redUserId, "Game On!",
-                                        `${session.username} joined your game! It's your turn.`, { gameCode: code });
-                                }
-
-                                // Persist updated state
-                                auth.persistGameState(room.code, room.state, room.redUserId, room.yellowUserId)
-                                    .catch(err => console.error('[ASYNC] Persist error after join:', err.message));
-
-                                console.log(`[ASYNC] Player ${session.username} joined async game ${code} via join_room fallback`);
+                            const row = await auth.loadGameState(code);
+                            if (row && row.phase === 'waiting') {
+                                const r = await attachJoinerToAsyncGame(ws, session, code);
+                                if (!r.error) break;
+                                send(ws, { type: 'auth_error', error: r.error });
                                 break;
+                            }
+                            if (row && (row.red_user_id === session.userId || row.yellow_user_id === session.userId)) {
+                                // It's one of my games — rejoin it
+                                const room = await hydrateRoom(code);
+                                if (room) {
+                                    await rejoinSeat(ws, room, row.red_user_id === session.userId ? 0 : 1, session);
+                                    break;
+                                }
                             }
                         } catch (e) {
                             console.error('[ASYNC] join_room DB fallback error:', e.message);
-                            /* fall through to original error */
                         }
                     }
                 }
                 send(ws, { type: result.error, code });
             } else if (result.sameUser) {
                 // v115h: Same user rejoining (clicked their own invite link)
-                // Treat as a reconnect — send them current game state
-                const room = result.room;
-                const team = result.slot === 0 ? 'red' : 'yellow';
-                console.log('[JOIN] Same user rejoining room ' + code + ' as ' + team);
-                send(ws, { type: 'reconnected', yourTeam: team, serverState: {
-                    currentTeam: room.state.currentTeam,
-                    redThrown: room.state.redThrown,
-                    yellowThrown: room.state.yellowThrown,
-                    redScore: room.state.redScore,
-                    yellowScore: room.state.yellowScore,
-                    currentEnd: room.state.currentEnd,
-                    totalEnds: room.state.totalEnds,
-                    hammer: room.state.hammer,
-                    endScores: room.state.endScores,
-                    stones: room.state.settledStones,
-                    phase: room.state.phase,
-                    throwInProgress: room.state.throwInProgress,
-                }});
+                console.log('[JOIN] Same user rejoining room ' + code + ' as ' + teamOf(result.slot));
+                await rejoinSeat(ws, result.room, result.slot, playerSessions.get(ws));
             } else {
                 send(ws, { type: 'room_joined', code });
                 await startGame(result.room);
@@ -2178,7 +2435,7 @@ async function handleMessage(ws, message) {
 
                 // Randomly assign teams
                 const [red, yellow] = Math.random() < 0.5 ? [p1, p2] : [p2, p1];
-                const room = createRoom(red);
+                const room = createRoom(red, undefined, await generateUniqueCode());
                 room.players[1] = yellow;
                 playerRooms.set(yellow, room.code);
                 await startGame(room);
@@ -2199,263 +2456,57 @@ async function handleMessage(ws, message) {
         // ============================================================
         case 'throw': {
             const code = playerRooms.get(ws);
-            if (!code) {
-                console.log('[THROW REJECTED] ws not in any room');
-                send(ws, { type: 'throw_rejected', reason: 'not_in_room' });
-                return;
-            }
-            const room = rooms.get(code);
+            const room = code ? rooms.get(code) : null;
             if (!room) {
-                send(ws, { type: 'throw_rejected', reason: 'room_gone' });
+                send(ws, { type: 'throw_rejected', reason: code ? 'room_gone' : 'not_in_room' });
                 return;
             }
-
-            const team = getPlayerTeam(room, ws);
-            if (team !== room.state.currentTeam) {
-                console.log(`[THROW REJECTED] ${team} tried to throw but currentTeam is ${room.state.currentTeam} (room ${code})`);
-                send(ws, { type: 'throw_rejected', reason: 'not_your_turn', serverCurrentTeam: room.state.currentTeam });
-                return;
-            }
-
-            // Reject if a throw is already in progress
-            if (room.state.throwInProgress) {
-                console.log(`[THROW REJECTED] throw already in progress (room ${code})`);
-                send(ws, { type: 'throw_rejected', reason: 'throw_in_progress' });
-                return;
-            }
-
-            // Lock immediately to prevent any possibility of double-throw
-            room.state.throwInProgress = true;
-            room.state.phase = 'throwing';
-
-            const throwParams = {
-                aim: data.aim,
-                weight: data.weight,
-                spinDir: data.spinDir,
-                spinAmount: data.spinAmount,
-                sweepLevel: data.sweepLevel || 'none',
+            const idx = getPlayerIndex(room, ws);
+            const team = idx === -1 ? null : teamOf(idx);
+            const s = room.state;
+            const reject = (reason) => {
+                console.log(`[THROW REJECTED] ${reason} team=${team} turn=${s.currentTeam} phase=${s.phase} (room ${code})`);
+                send(ws, {
+                    type: 'throw_rejected', reason, serverCurrentTeam: s.currentTeam,
+                    gameState: idx === -1 ? undefined : buildSnapshot(room, idx),
+                });
             };
 
-            // Save pre-throw stone snapshot for replay
-            const preThrowStones = room.state.settledStones.map(s => ({ team: s.team, x: s.x, y: s.y }));
-            room.state.lastPreThrowStones = preThrowStones;
-            room.state.lastThrowParams = throwParams;
-
-            // Increment throw count (server tracks this now)
-            if (team === 'red') {
-                room.state.redThrown++;
-            } else {
-                room.state.yellowThrown++;
+            // v130: Idempotent retry — same throwId we already accepted
+            if (data.throwId && s.lastThrowId === data.throwId) {
+                if (s.throwInProgress) send(ws, { type: 'throw_ack', throwId: data.throwId, seq: s.seq });
+                else send(ws, { type: 'state', inRoom: true, roomCode: room.code, yourTeam: team, isAsync: room.isAsync, gameState: buildSnapshot(room, idx) });
+                return;
             }
+            if (idx === -1) return reject('not_in_room');
+            if (s.phase !== 'playing') return reject(s.phase === 'throwing' ? 'throw_in_progress' : 'game_not_active');
+            if (s.throwInProgress) return reject('throw_in_progress');
+            if (team !== s.currentTeam) return reject('not_your_turn');
+            const thrownByTeam = team === 'red' ? s.redThrown : s.yellowThrown;
+            if (thrownByTeam >= 8) return reject('no_stones_left');
 
-            // Snapshot FGZ-protected stones BEFORE physics runs
-            serverSnapshotFGZ(room, team);
+            // v130: Validate + clamp inputs (NaN / huge values could hang physics)
+            const num = (v) => (typeof v === 'number' && Number.isFinite(v)) ? v : NaN;
+            const aim = num(data.aim), weight = num(data.weight), spinAmount = num(data.spinAmount);
+            const spinDir = data.spinDir === 1 || data.spinDir === -1 ? data.spinDir : NaN;
+            if ([aim, weight, spinAmount, spinDir].some(Number.isNaN)) return reject('invalid_params');
+            const level = ['none', 'light', 'hard'].includes(data.sweepLevel) ? data.sweepLevel : 'none';
+            const throwParams = {
+                aim: Math.max(-6, Math.min(6, aim)),
+                weight: Math.max(0, Math.min(100, weight)),
+                spinDir,
+                spinAmount: Math.max(0, Math.min(6, spinAmount)),
+                sweepLevel: level,
+            };
 
-            console.log(`[THROW OK] ${team} throwing: aim=${data.aim} weight=${data.weight} sweep=${throwParams.sweepLevel} redThrown=${room.state.redThrown} yellowThrown=${room.state.yellowThrown} (room ${code})`);
+            const preThrowStones = startThrow(room, team, throwParams, data.throwId);
+            console.log(`[THROW OK] ${team} aim=${throwParams.aim} weight=${throwParams.weight} R${s.redThrown}/Y${s.yellowThrown} seq=${s.seq} (room ${code})`);
 
-            // Acknowledge the throw
-            send(ws, { type: 'throw_ack' });
-
-            // Notify opponent that a throw is in progress
-            const opponent = getOpponent(room, ws);
-            if (opponent && opponent.readyState === WebSocket.OPEN) {
-                send(opponent, {
-                    type: 'opponent_throw_started',
-                    throwParams,
-                });
+            send(ws, { type: 'throw_ack', throwId: data.throwId || null, seq: s.seq });
+            const opponent = room.players[1 - idx];
+            if (isOpen(opponent)) {
+                send(opponent, { type: 'opponent_throw_started', throwParams, seq: s.seq, preThrowStones });
             }
-
-            // v112a: Safety timeout — if physics takes >30s, force-complete
-            const physicsTimeout = setTimeout(() => {
-                if (room.state.throwInProgress) {
-                    console.error(`[THROW TIMEOUT] Physics took >30s — forcing completion (room ${code})`);
-                    if (room.state.physicsInterval) clearInterval(room.state.physicsInterval);
-                    room.state.throwInProgress = false;
-                    room.state.phase = 'playing';
-                    room.state.currentTeam = room.state.currentTeam === 'red' ? 'yellow' : 'red';
-                    const fallback = {
-                        type: 'throw_result',
-                        stones: room.state.settledStones, currentTeam: room.state.currentTeam,
-                        redThrown: room.state.redThrown, yellowThrown: room.state.yellowThrown,
-                        redScore: room.state.redScore, yellowScore: room.state.yellowScore,
-                        currentEnd: room.state.currentEnd, totalEnds: room.state.totalEnds,
-                        hammer: room.state.hammer, endScores: room.state.endScores,
-                        throwParams, preThrowStones, hogViolation: false, fgzViolation: false,
-                        throwerTeam: team, endComplete: false, gameOver: false,
-                    };
-                    if (ws.readyState === WebSocket.OPEN) send(ws, fallback);
-                    const to = getOpponent(room, ws);
-                    if (to && to.readyState === WebSocket.OPEN) send(to, fallback);
-                }
-            }, 30000);
-
-            // Run physics on the server
-            runServerPhysics(room, throwParams, (result) => {
-                try {
-                    clearTimeout(physicsTimeout);
-
-                    // Room may have been destroyed during physics (both players disconnected)
-                    if (!rooms.has(code)) {
-                        console.log(`[THROW] Room ${code} destroyed during physics — discarding result`);
-                        return;
-                    }
-
-                    // Physics settled — update authoritative state
-                    room.state.settledStones = result.stones;
-                    room.state.throwInProgress = false;
-                    room.state.phase = 'playing';
-
-                    // Check if end is complete (all 16 stones thrown)
-                    let endResult = null;
-                    let gameOver = false;
-                    if (room.state.redThrown >= 8 && room.state.yellowThrown >= 8) {
-                        endResult = serverEndOfEnd(room);
-                        gameOver = endResult.gameOver;
-                    } else {
-                        // Toggle turn (ONCE — server is sole authority)
-                        room.state.currentTeam = room.state.currentTeam === 'red' ? 'yellow' : 'red';
-                        // If current team has thrown all 8, switch again
-                        if (room.state.currentTeam === 'red' && room.state.redThrown >= 8) {
-                            room.state.currentTeam = 'yellow';
-                        } else if (room.state.currentTeam === 'yellow' && room.state.yellowThrown >= 8) {
-                            room.state.currentTeam = 'red';
-                        }
-                    }
-
-                    console.log(`[THROW SETTLED] ${team} -> stones=${result.stones.length} hog=${result.hogViolation} fgz=${result.fgzViolation} steps=${result.stepCount} currentTeam=${room.state.currentTeam} (room ${code})`);
-
-                    // Build the throw_result message for BOTH players
-                    const throwResultMsg = {
-                        type: 'throw_result',
-                        stones: room.state.settledStones,
-                        currentTeam: room.state.currentTeam,
-                        redThrown: room.state.redThrown,
-                        yellowThrown: room.state.yellowThrown,
-                        redScore: room.state.redScore,
-                        yellowScore: room.state.yellowScore,
-                        currentEnd: room.state.currentEnd,
-                        totalEnds: room.state.totalEnds,
-                        hammer: room.state.hammer,
-                        endScores: room.state.endScores,
-                        throwParams,
-                        preThrowStones,
-                        sweepTimeline: room.state.sweepTimeline || [], // v127
-                        hogViolation: result.hogViolation,
-                        fgzViolation: result.fgzViolation,
-                        throwerTeam: team,
-                        endComplete: !!endResult,
-                        gameOver,
-                    };
-
-                    // Send to both players
-                    if (ws.readyState === WebSocket.OPEN) {
-                        send(ws, throwResultMsg);
-                    }
-                    const opp = getOpponent(room, ws);
-                    if (opp && opp.readyState === WebSocket.OPEN) {
-                        send(opp, throwResultMsg);
-                    }
-                    // v127: Clean up sweep timeline after sending
-                    delete room.state.sweepTimeline;
-
-                    // Record game result if game over
-                    if (gameOver) {
-                        room.state.phase = 'finished';
-                        // Auto-record game result on server
-                        if (!room.resultRecorded) {
-                            room.resultRecorded = true;
-                            const redSession = (room.players[0] ? playerSessions.get(room.players[0]) : null) || room.sessions[0];
-                            const yellowSession = (room.players[1] ? playerSessions.get(room.players[1]) : null) || room.sessions[1];
-                            // v123: For async rooms, use stored userIds as fallback
-                            const redUserId = redSession?.userId || (room.isAsync ? room.redUserId : null);
-                            const yellowUserId = yellowSession?.userId || (room.isAsync ? room.yellowUserId : null);
-                            if (redUserId && yellowUserId) {
-                                auth.recordGameResult(
-                                    redUserId,
-                                    yellowUserId,
-                                    room.state.redScore,
-                                    room.state.yellowScore,
-                                    room.state.currentEnd
-                                ).then(ratingResult => {
-                                    if (ratingResult) {
-                                        if (room.players[0] && room.players[0].readyState === WebSocket.OPEN) {
-                                            send(room.players[0], { type: 'rating_update', rank: ratingResult.red.rank });
-                                        }
-                                        if (room.players[1] && room.players[1].readyState === WebSocket.OPEN) {
-                                            send(room.players[1], { type: 'rating_update', rank: ratingResult.yellow.rank });
-                                        }
-                                    }
-                                }).catch(err => console.error('Game result recording error:', err));
-                            }
-                        }
-                    }
-
-                    // Build rich push context
-                    const pushScore = `${room.state.redScore}-${room.state.yellowScore}`;
-                    const pushEnd = `End ${room.state.currentEnd}/${room.state.totalEnds || 4}`;
-                    const pushExtra = { gameCode: code };
-                    const throwerName = (playerSessions.get(ws) || room.sessions[team === 'red' ? 0 : 1])?.username || 'Opponent';
-
-                    // Send push notification to next player (if not game over)
-                    if (!gameOver && process.env.VAPID_PUBLIC_KEY) {
-                        const nextIdx = room.state.currentTeam === 'red' ? 0 : 1;
-                        const nextWs = room.players[nextIdx];
-                        const nextSession = nextWs ? playerSessions.get(nextWs) : null;
-                        if (nextSession?.userId) {
-                            if (endResult) {
-                                sendPushNotification(nextSession.userId, 'New end starting!',
-                                    `${pushEnd} — Score: ${pushScore}. You throw first!`, pushExtra);
-                            } else {
-                                sendPushNotification(nextSession.userId, "It's your turn!",
-                                    `${throwerName} threw — ${pushEnd}, Score: ${pushScore}`, pushExtra);
-                            }
-                        }
-                    }
-
-                    // v123: Persist async game state after every throw
-                    if (room.isAsync) {
-                        auth.persistGameState(room.code, room.state, room.redUserId, room.yellowUserId)
-                            .catch(err => console.error(`[ASYNC] Persist error (room ${code}):`, err.message));
-
-                        // Push notify offline opponent
-                        const throwerIdx = team === 'red' ? 0 : 1;
-                        const opponentIdx = 1 - throwerIdx;
-                        if (!room.players[opponentIdx]) {
-                            const oppUserId = opponentIdx === 0 ? room.redUserId : room.yellowUserId;
-                            if (oppUserId) {
-                                if (!gameOver) {
-                                    sendPushNotification(oppUserId, "Your Turn!",
-                                        `${throwerName} threw — ${pushEnd}, Score: ${pushScore}`, pushExtra);
-                                } else {
-                                    const winner = room.state.redScore > room.state.yellowScore ? 'Red' : 'Yellow';
-                                    sendPushNotification(oppUserId, "Game Over!",
-                                        `Final: ${pushScore} — ${winner} wins!`, pushExtra);
-                                }
-                            }
-                        }
-                    }
-                } catch (err) {
-                    // v112a: Error recovery — ensure game doesn't get stuck
-                    console.error(`[THROW ERROR] Physics callback error (room ${code}):`, err);
-                    clearTimeout(physicsTimeout);
-                    room.state.throwInProgress = false;
-                    room.state.phase = 'playing';
-                    room.state.currentTeam = room.state.currentTeam === 'red' ? 'yellow' : 'red';
-                    const fallback = {
-                        type: 'throw_result',
-                        stones: room.state.settledStones, currentTeam: room.state.currentTeam,
-                        redThrown: room.state.redThrown, yellowThrown: room.state.yellowThrown,
-                        redScore: room.state.redScore, yellowScore: room.state.yellowScore,
-                        currentEnd: room.state.currentEnd, totalEnds: room.state.totalEnds,
-                        hammer: room.state.hammer, endScores: room.state.endScores,
-                        throwParams, preThrowStones, hogViolation: false, fgzViolation: false,
-                        throwerTeam: team, endComplete: false, gameOver: false,
-                    };
-                    if (ws.readyState === WebSocket.OPEN) send(ws, fallback);
-                    const opp2 = getOpponent(room, ws);
-                    if (opp2 && opp2.readyState === WebSocket.OPEN) send(opp2, fallback);
-                }
-            });
             break;
         }
 
@@ -2464,11 +2515,12 @@ async function handleMessage(ws, message) {
             if (!code) break;
             const room = rooms.get(code);
             if (!room || !room.state.throwInProgress) break;
+            if (!['none', 'light', 'hard'].includes(data.level)) break;
 
             const team = getPlayerTeam(room, ws);
             // v115b: Only the THROWING team can sweep their own stone
             if (team === room.state.currentTeam) {
-                room.state.liveSweepLevel = data.level; // 'none', 'light', 'hard'
+                room.state.liveSweepLevel = data.level;
                 // v127: Record in sweep timeline for replay
                 if (room.state.sweepTimeline) {
                     room.state.sweepTimeline.push({
@@ -2477,11 +2529,8 @@ async function handleMessage(ws, message) {
                         level: data.level
                     });
                 }
-                // Broadcast to opponent so they see sweep feedback
                 const opp = getOpponent(room, ws);
-                if (opp && opp.readyState === WebSocket.OPEN) {
-                    send(opp, { type: 'opponent_sweep_change', level: data.level });
-                }
+                if (isOpen(opp)) send(opp, { type: 'opponent_sweep_change', level: data.level });
             }
             break;
         }
@@ -2522,40 +2571,13 @@ async function handleMessage(ws, message) {
             break;
         }
 
-        // ---- GAME OVER (record result) ----
+        // ---- GAME OVER ----
+        // v130: The server records results itself from its own state. A client's
+        // game_over is only a nudge; its scores are ignored.
         case 'game_over': {
             const code = playerRooms.get(ws);
-            if (!code) return;
-            const room = rooms.get(code);
-            if (!room) return;
-
-            // Only record once per game
-            if (room.resultRecorded) break;
-            room.resultRecorded = true;
-
-            const redSession = (room.players[0] ? playerSessions.get(room.players[0]) : null) || room.sessions[0];
-            const yellowSession = (room.players[1] ? playerSessions.get(room.players[1]) : null) || room.sessions[1];
-
-            // Only record if both players are logged in
-            if (redSession && yellowSession) {
-                const ratingResult = await auth.recordGameResult(
-                    redSession.userId,
-                    yellowSession.userId,
-                    data.redScore,
-                    data.yellowScore,
-                    data.endCount
-                );
-
-                // Send updated rating/rank to both players
-                if (ratingResult) {
-                    if (room.players[0] && room.players[0].readyState === WebSocket.OPEN) {
-                        send(room.players[0], { type: 'rating_update', rank: ratingResult.red.rank });
-                    }
-                    if (room.players[1] && room.players[1].readyState === WebSocket.OPEN) {
-                        send(room.players[1], { type: 'rating_update', rank: ratingResult.yellow.rank });
-                    }
-                }
-            }
+            const room = code ? rooms.get(code) : null;
+            if (room && room.state.phase === 'finished') recordRoomResult(room);
             break;
         }
 
@@ -2564,25 +2586,15 @@ async function handleMessage(ws, message) {
             const code = playerRooms.get(ws);
             if (!code) return;
             const room = rooms.get(code);
-            if (!room) return;
+            if (!room || room.state.phase !== 'finished') return;
 
             const opponent = getOpponent(room, ws);
             if (!room._rematchRequested) {
                 room._rematchRequested = ws;
                 send(opponent, { type: 'rematch_requested' });
             } else if (room._rematchRequested !== ws) {
-                // Both players want rematch - restart with fresh game state
                 room._rematchRequested = null;
-                initFullGameState(room);
-                room.state.totalEnds = room.totalEnds;
-                room.resultRecorded = false;
-                // Re-cache sessions
-                room.sessions[0] = playerSessions.get(room.players[0]) || room.sessions[0];
-                room.sessions[1] = playerSessions.get(room.players[1]) || room.sessions[1];
-                const redInfo = await getPlayerInfo(room.players[0]);
-                const yellowInfo = await getPlayerInfo(room.players[1]);
-                send(room.players[0], { type: 'rematch_accepted', yourTeam: 'red', opponent: yellowInfo, totalEnds: room.totalEnds || 4 });
-                send(room.players[1], { type: 'rematch_accepted', yourTeam: 'yellow', opponent: redInfo, totalEnds: room.totalEnds || 4 });
+                await startGame(room);
             }
             break;
         }
@@ -2591,139 +2603,32 @@ async function handleMessage(ws, message) {
             const code = playerRooms.get(ws);
             if (!code) return;
             const room = rooms.get(code);
-            if (!room) return;
+            if (!room) { playerRooms.delete(ws); return; }
+            const idx = getPlayerIndex(room, ws);
+
+            // v130: Signed-in games never get destroyed by leaving — the game
+            // continues in My Games (forfeit is the explicit way to end it).
+            if (room.persisted && idx !== -1) {
+                room.players[idx] = null;
+                room.inactiveSince[idx] = Date.now();
+                playerRooms.delete(ws);
+                persistRoom(room);
+                if (room.state.phase !== 'finished' && !room.isAsync) convertToAsync(room, idx, 'left');
+                else send(room.players[1 - idx], { type: 'opponent_presence', online: false });
+                break;
+            }
 
             const opponent = getOpponent(room, ws);
-            if (opponent && opponent.readyState === WebSocket.OPEN) {
+            if (isOpen(opponent)) {
                 send(opponent, { type: 'opponent_left' });
                 playerRooms.delete(opponent);
-                // Broadcast opponent back to 'online' since they left the game
                 const oppSession = playerSessions.get(opponent);
                 if (oppSession?.userId) broadcastPresenceToFriends(oppSession.userId, 'online');
             }
             playerRooms.delete(ws);
             destroyRoom(code);
-            // Broadcast self back to 'online'
             const mySession = playerSessions.get(ws);
             if (mySession?.userId) broadcastPresenceToFriends(mySession.userId, 'online');
-            break;
-        }
-
-        // ============================================================
-        // v112: SIMPLIFIED RECONNECT — server owns all state
-        // ============================================================
-        case 'reconnect': {
-            const code = (data.code || '').toUpperCase();
-            const room = rooms.get(code);
-            if (!room) {
-                send(ws, { type: 'reconnect_failed' });
-                return;
-            }
-
-            // Client sends a team hint (from sessionStorage) so we can place them
-            // back in their ORIGINAL slot and avoid swapping team colors.
-            const teamHint = data.team;
-            const hintSlot = teamHint === 'red' ? 0 : teamHint === 'yellow' ? 1 : -1;
-
-            let emptySlot = -1;
-            if (hintSlot !== -1 && room.players[hintSlot] === null) {
-                emptySlot = hintSlot;
-            } else if (hintSlot !== -1 && room.players[hintSlot] &&
-                room.players[hintSlot] !== ws &&
-                room.players[hintSlot].readyState !== WebSocket.OPEN) {
-                playerRooms.delete(room.players[hintSlot]);
-                playerSessions.delete(room.players[hintSlot]);
-                room.players[hintSlot] = null;
-                emptySlot = hintSlot;
-            } else if (hintSlot !== -1 && room.players[hintSlot] === ws) {
-                emptySlot = hintSlot;
-            } else {
-                emptySlot = room.players[0] === null ? 0 : room.players[1] === null ? 1 : -1;
-            }
-
-            if (emptySlot === -1) {
-                for (let i = 0; i < 2; i++) {
-                    const existingWs = room.players[i];
-                    if (existingWs && existingWs !== ws && existingWs.readyState !== WebSocket.OPEN) {
-                        playerRooms.delete(existingWs);
-                        playerSessions.delete(existingWs);
-                        room.players[i] = null;
-                        emptySlot = i;
-                        break;
-                    }
-                    if (existingWs && existingWs === ws) {
-                        emptySlot = i;
-                        break;
-                    }
-                }
-            }
-
-            if (emptySlot === -1) {
-                send(ws, { type: 'reconnect_failed' });
-                return;
-            }
-
-            if (room.players[emptySlot] !== ws || playerRooms.get(ws) !== code) {
-                room.players[emptySlot] = ws;
-                playerRooms.set(ws, code);
-            }
-
-            if (room.disconnectTimers[emptySlot]) {
-                clearTimeout(room.disconnectTimers[emptySlot]);
-                room.disconnectTimers[emptySlot] = null;
-            }
-
-            if (room.sessions[emptySlot] && !playerSessions.get(ws)) {
-                playerSessions.set(ws, room.sessions[emptySlot]);
-                onlineUsers.set(room.sessions[emptySlot].userId, ws);
-            }
-
-            const team = emptySlot === 0 ? 'red' : 'yellow';
-            const opponentWs = getOpponent(room, ws);
-            const opponentInfo = opponentWs ? await getPlayerInfo(opponentWs) : null;
-
-            // v112: Server owns ALL game state — send it directly.
-            // No more snapshot patching or currentTeam overrides needed.
-            console.log(`[RECONNECT] Sending reconnected to slot ${emptySlot} (${team}): currentTeam=${room.state.currentTeam} stones=${room.state.settledStones.length} throwInProgress=${room.state.throwInProgress} (room ${code})`);
-
-            send(ws, {
-                type: 'reconnected',
-                yourTeam: team,
-                // v112: Send full authoritative state from server
-                gameState: {
-                    currentTeam: room.state.currentTeam,
-                    settledStones: room.state.settledStones,
-                    redThrown: room.state.redThrown,
-                    yellowThrown: room.state.yellowThrown,
-                    currentEnd: room.state.currentEnd,
-                    totalEnds: room.state.totalEnds,
-                    redScore: room.state.redScore,
-                    yellowScore: room.state.yellowScore,
-                    hammer: room.state.hammer,
-                    endScores: room.state.endScores,
-                    throwInProgress: room.state.throwInProgress,
-                    lastThrowParams: room.state.lastThrowParams,
-                    lastPreThrowStones: room.state.lastPreThrowStones,
-                },
-                opponent: opponentInfo,
-            });
-
-            // Clear any queued messages (server state is complete)
-            room.pendingMessages[emptySlot] = [];
-
-            // Notify opponent
-            if (opponentWs && opponentWs.readyState === WebSocket.OPEN) {
-                await new Promise(r => setTimeout(r, 300));
-                room.sessions[emptySlot] = playerSessions.get(ws) || room.sessions[emptySlot];
-                const myInfo = await getPlayerInfo(ws);
-                send(opponentWs, { type: 'opponent_reconnected', opponent: myInfo });
-            }
-
-            // v128: Broadcast presence to async game opponents on reconnect
-            const reconnSession = playerSessions.get(ws);
-            if (reconnSession?.userId) {
-                broadcastPresenceToAsyncOpponents(reconnSession.userId, true);
-            }
             break;
         }
     }
@@ -2734,6 +2639,7 @@ async function handleMessage(ws, message) {
 // --------------------------------------------------------
 wss.on('connection', (ws) => {
     ws.isAlive = true;
+    ws.lastMsgAt = Date.now();
 
     ws.on('pong', () => {
         ws.isAlive = true;
@@ -2741,8 +2647,9 @@ wss.on('connection', (ws) => {
 
     ws.on('message', (message) => {
         ws.isAlive = true;
+        ws.lastMsgAt = Date.now();
         handleMessage(ws, message.toString()).catch(err => {
-            console.error('[MESSAGE ERROR]', err.message);
+            console.error('[MESSAGE ERROR]', err && err.stack ? err.stack : err);
         });
     });
 
@@ -2757,19 +2664,17 @@ wss.on('connection', (ws) => {
 
 // --------------------------------------------------------
 // HEARTBEAT - detect dead connections
-// Uses missedPings counter: connections survive 3 missed pings (up to 6 min)
-// to tolerate mobile tab-switching (sending a text, checking another app).
-// Mobile browsers throttle/suspend WebSocket-level pong responses when
-// backgrounded, so we must be VERY generous here. False positives
-// (killing a live connection) are far worse than false negatives
-// (keeping a dead connection around a few extra minutes).
+// v130: Fast detection (≈40-60s). This used to be 6+ minutes so a backgrounded
+// phone wouldn't lose its seat — but rejoin is now identity-based and always
+// reclaims the seat, so a quick cut-off is safe and stops zombie sockets from
+// blocking the turn notification / opponent status.
 // --------------------------------------------------------
 const heartbeatInterval = setInterval(() => {
     wss.clients.forEach((ws) => {
         if (!ws.isAlive) {
             ws._missedPings = (ws._missedPings || 0) + 1;
-            if (ws._missedPings >= 3) {
-                console.log('[HEARTBEAT] Terminating dead connection (missed 3 pings)');
+            if (ws._missedPings >= 2) {
+                console.log('[HEARTBEAT] Terminating dead connection');
                 cleanupPlayer(ws);
                 return ws.terminate();
             }
@@ -2777,10 +2682,9 @@ const heartbeatInterval = setInterval(() => {
             ws._missedPings = 0;
         }
         ws.isAlive = false;
-        // Send WebSocket-level ping (client auto-replies with pong)
         try { ws.ping(); } catch (_) { }
     });
-}, 120000); // 120 seconds per cycle — 3 missed = 6 min tolerance
+}, HEARTBEAT_MS);
 
 // --------------------------------------------------------
 // STALE ROOM CLEANUP
@@ -2827,6 +2731,7 @@ const staleReminderInterval = setInterval(async () => {
               AND yellow_user_id IS NOT NULL
               AND last_move_at < NOW() - INTERVAL '24 hours'
               AND last_move_at > NOW() - INTERVAL '7 days'
+              AND (reminded_at IS NULL OR reminded_at < NOW() - INTERVAL '24 hours')
         `);
         for (const game of result.rows) {
             const waitingUserId = game.current_team === 'red' ? game.red_user_id : game.yellow_user_id;
@@ -2839,6 +2744,10 @@ const staleReminderInterval = setInterval(async () => {
             } catch (_) { /* ignore */ }
             const score = `${game.red_score}-${game.yellow_score}`;
             const endInfo = `End ${game.current_end}/${game.total_ends}`;
+            // Skip if that player is in the game right now
+            const liveRoom = rooms.get(game.game_code);
+            if (liveRoom && isSeatActive(liveRoom, game.current_team === 'red' ? 0 : 1)) continue;
+            db.query('UPDATE async_games SET reminded_at = NOW() WHERE game_code = $1', [game.game_code]).catch(() => { });
             sendPushNotification(
                 waitingUserId,
                 'Your move is waiting!',
@@ -2852,12 +2761,13 @@ const staleReminderInterval = setInterval(async () => {
     } catch (err) {
         console.error('[STALE] Reminder check failed:', err.message);
     }
-}, 6 * 60 * 60 * 1000); // Every 6 hours
+}, 60 * 60 * 1000); // v130: hourly check, at most one reminder per game per day
 
 wss.on('close', () => {
     clearInterval(heartbeatInterval);
     clearInterval(cleanupInterval);
     clearInterval(staleReminderInterval);
+    clearInterval(watchdogInterval);
 });
 
 // --------------------------------------------------------

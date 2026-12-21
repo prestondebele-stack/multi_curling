@@ -4,7 +4,8 @@
     "description": "WebSocket server for Online Curling",
     "main": "server.js",
     "scripts": {
-        "start": "node server.js"
+        "start": "node server.js",
+        "test": "node --test --test-concurrency=1 test/*.test.js"
     },
     "dependencies": {
         "bcryptjs": "^2.4.3",
@@ -12,5 +13,8 @@
         "uuid": "^9.0.0",
         "web-push": "^3.6.7",
         "ws": "^8.16.0"
+    },
+    "devDependencies": {
+        "pg-mem": "^3.0.14"
     }
 }

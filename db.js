@@ -14,6 +14,17 @@ function init() {
         return;
     }
 
+    // Test mode: in-memory Postgres emulator (dev dependency) so the full
+    // persistence path can be exercised without a real database.
+    if (connectionString === 'pg-mem') {
+        const { newDb } = require('pg-mem');
+        const mem = newDb();
+        const adapter = mem.adapters.createPg();
+        pool = new adapter.Pool();
+        console.log('Using in-memory pg-mem database (test mode)');
+        return;
+    }
+
     pool = new Pool({
         connectionString,
         ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
@@ -159,6 +170,23 @@ async function initSchema() {
 
             -- v127b: Track invited user ID so invites show in their My Games
             ALTER TABLE async_games ADD COLUMN IF NOT EXISTS invited_user_id INTEGER DEFAULT NULL;
+        `);
+
+        // v130: Live games are persisted too (mode='live'), state version for
+        // client resync, and reminder bookkeeping (at most one per day).
+        await pool.query(`ALTER TABLE async_games ADD COLUMN IF NOT EXISTS mode VARCHAR(10) DEFAULT 'async';`);
+        await pool.query(`ALTER TABLE async_games ADD COLUMN IF NOT EXISTS seq INTEGER DEFAULT 0;`);
+        await pool.query(`ALTER TABLE async_games ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMP DEFAULT NULL;`);
+
+        // v130: Login sessions survive server restarts / deploys
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS sessions (
+                token VARCHAR(64) PRIMARY KEY,
+                user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                username VARCHAR(30) NOT NULL,
+                created_at TIMESTAMP DEFAULT NOW(),
+                last_used_at TIMESTAMP DEFAULT NOW()
+            );
         `);
 
         dbAvailable = true;
