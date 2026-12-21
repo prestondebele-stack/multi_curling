@@ -1189,6 +1189,7 @@ function onThrowSettled(room, team, throwParams, preThrowStones, result, throwSe
             hammer: s.hammer,
             endScores: s.endScores,
             throwParams,
+            splitTime: CurlingPhysics.splitTime(throwParams.weight), // v131
             preThrowStones,
             sweepTimeline: s.sweepTimeline || [],
             hogViolation: result.hogViolation,

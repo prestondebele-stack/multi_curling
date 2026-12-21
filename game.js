@@ -642,6 +642,11 @@
         updateModeUI();
         updateScoreboardNames();
 
+        const lastWeight = snap.lastThrowParams ? snap.lastThrowParams.weight : null;
+        if (lastWeight === null) SplitWatch.hide();
+        else if (snap.throwInProgress) SplitWatch.start(lastWeight);
+        else SplitWatch.settle(lastWeight, snap.splitTime);
+
         if (snap.phase === 'finished') {
             gameState.phase = 'gameover';
             VIEW.followStone = false;
@@ -719,6 +724,74 @@
                 e.textContent = text || 'Synced \u2713';
                 e.className = 'visible ok';
                 hideTimer = setTimeout(() => { e.className = ''; }, 1400);
+            },
+        };
+    })();
+
+    // v131: Split stopwatch — starts itself at the back line, stops at the hog
+    // line, and adds a plain-words note once the shot is over. The reading comes
+    // from the stone's position, so it survives sync corrections and replays.
+    const SplitWatch = (() => {
+        const TIP_KEY = 'curling_split_tip_seen';
+        const el = document.getElementById('split-watch');
+        const timeEl = document.getElementById('split-time');
+        const noteEl = document.getElementById('split-note');
+        let weight = null;
+        let running = false;
+
+        const isWeight = (w) => typeof w === 'number' && Number.isFinite(w);
+
+        function note(w, split) {
+            // Compare what the player sees (hundredths)
+            if (Math.abs(Math.round(split * 100) - Math.round(CurlingPhysics.SPLIT.buttonTime * 100)) <= 1) {
+                return '\u{1F3AF} Button weight!';
+            }
+            const label = CurlingPhysics.weightLabel(w);
+            return label === 'Too light' ? label : label + ' weight';
+        }
+
+        function showTipOnce() {
+            try {
+                if (localStorage.getItem(TIP_KEY)) return;
+                localStorage.setItem(TIP_KEY, '1');
+            } catch (_) { return; }
+            showGameToast('That\u2019s your split! Curlers time the stone from the back line to the hog line. About 3.8 seconds is a draw to the button.', 9000);
+        }
+
+        return {
+            start(w) {
+                if (!isWeight(w)) { this.hide(); return; }
+                weight = w;
+                running = true;
+                timeEl.textContent = '0.00 s';
+                noteEl.textContent = '';
+                el.className = 'visible running';
+            },
+            // Called every frame with the delivered stone
+            update(stone) {
+                if (!running || !stone) return;
+                const done = stone.y >= P.nearHogLine;
+                timeEl.textContent = CurlingPhysics.splitTime(weight, stone.y).toFixed(2) + ' s';
+                if (!done) return;
+                running = false;
+                el.className = 'visible';
+                if (!gameState.isReplaying) showTipOnce();
+            },
+            // Shot over: final time (the server's, when online) plus the note
+            settle(w, officialSplit) {
+                if (!isWeight(w)) w = weight;
+                if (!isWeight(w)) return;
+                weight = w;
+                running = false;
+                const split = isWeight(officialSplit) ? officialSplit : CurlingPhysics.splitTime(w);
+                timeEl.textContent = split.toFixed(2) + ' s';
+                noteEl.textContent = note(w, split);
+                el.className = 'visible';
+            },
+            hide() {
+                weight = null;
+                running = false;
+                el.className = '';
             },
         };
     })();
@@ -918,6 +991,7 @@
         }
 
         gameState.phase = 'delivering';
+        SplitWatch.start(weightPct);
         document.getElementById('throw-btn').disabled = true;
         document.getElementById('sweep-toggle-btn').style.display = 'block';
         document.getElementById('sweep-toggle-btn').textContent = 'SWEEP';
@@ -997,6 +1071,7 @@
             stoneTrail = [{ x: startX, y: startY }];
 
             gameState.phase = 'delivering';
+            SplitWatch.start(weightPct);
             gameState._myThrowInFlight = true; // v115b: thrower can sweep their own stone
             VIEW.followStone = true;
             document.getElementById('throw-btn').disabled = true;
@@ -2471,6 +2546,8 @@
         gameState.phase = 'delivering';
         VIEW.followStone = true;
 
+        SplitWatch.start(shot.weight);
+
         // Apply sweep during replay for accurate physics.
         // v112: Online throws use a fixed sweep level (no timeline). Local uses timeline.
         gameState._simStepCount = 0;  // reset step counter for replay
@@ -2501,6 +2578,7 @@
             gameState.phase = realPhase;
             gameState.deliveredStone = realDeliveredStone;
             gameState.currentTeam = prevTeam;
+            SplitWatch.settle(shot.weight);
             gameState.isReplaying = false;
             gameState.simSpeed = realSimSpeed; // restore normal speed
             gameState._replayRestore = null;
@@ -2558,6 +2636,8 @@
         gameState.currentTeam = team;
         VIEW.followStone = true;
 
+        SplitWatch.start(params.weight);
+
         // Apply sweep if available
         gameState._simStepCount = 0;
         if (params.sweepLevel && params.sweepLevel !== 'none') {
@@ -2587,6 +2667,8 @@
             document.getElementById('sweep-toggle-btn').textContent = 'SWEEP';
             document.getElementById('skip-replay-btn').style.display = 'none';
             updateUI();
+
+            SplitWatch.hide();
 
             // Return to lobby Best Shots panel
             document.getElementById('game-container').style.display = 'none';
@@ -2829,6 +2911,7 @@
 
                             // Check FGZ violation before advancing turn
                             checkFGZViolation();
+                            SplitWatch.settle();
 
                             gameState.phase = 'waitingNextTurn';
                             gameState.isSweeping = false;
@@ -2845,6 +2928,8 @@
                     gameState.isSweeping = false;
                 }
             } // end main-thread physics path
+
+            SplitWatch.update(gameState.deliveredStone);
         }
 
         // Camera
@@ -3406,6 +3491,7 @@
         console.trace('[RESET_GAME] stack trace');
         // v105: Stop Worker if running
         stopPhysicsWorker();
+        SplitWatch.hide();
         const preserveBotMode = gameState.botMode;
         const preserveOnlineMode = gameState.onlineMode;
         const preserveMyTeam = gameState.myTeam;
@@ -4580,6 +4666,7 @@
                 gameState.stones.push(stone);
                 gameState.deliveredStone = stone;
                 stoneTrail = [{ x: startX, y: startY }];
+                SplitWatch.start(tp.weight);
                 VIEW.followStone = true;
             }
 
@@ -4661,6 +4748,7 @@
                 lastThrowParams: data.throwParams ? { ...data.throwParams, sweepTimeline: data.sweepTimeline || [] } : null,
                 lastPreThrowStones: data.preThrowStones || null,
                 lastThrowerTeam: data.throwerTeam,
+                splitTime: data.splitTime,
             };
             if (!applyServerSnapshot(snap, { fromResult: true, endComplete: !!data.endComplete })) return;
 

@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const WebSocket = require('ws');
+const CurlingPhysics = require('../physics.js');
 
 const PORT = 3900 + Math.floor(Math.random() * 90);
 const URL = `ws://127.0.0.1:${PORT}`;
@@ -136,6 +137,39 @@ function throwStone(c, opts = {}) {
 }
 
 // ---------------- tests ----------------
+
+test('split time: a button draw reads 3.80 s and heavier throws are always faster', () => {
+    // Where does an unswept, straight stone of this weight stop?
+    const stopY = (w) => {
+        const st = [{ x: 0, y: CurlingPhysics.SPLIT.startY, vx: 0, vy: CurlingPhysics.weightToSpeed(w), omega: 0, angle: 0, active: true, moving: true }];
+        while (CurlingPhysics.simulate(st, 1 / 240, 'none'));
+        return st[0].y;
+    };
+    let lo = 0, hi = 100;
+    for (let i = 0; i < 25; i++) {
+        const mid = (lo + hi) / 2;
+        if (stopY(mid) < CurlingPhysics.POSITIONS.farTeeLine) lo = mid; else hi = mid;
+    }
+    assert.equal(CurlingPhysics.splitTime(lo).toFixed(2), '3.80');
+
+    for (let w = 1; w <= 100; w++) {
+        assert.ok(CurlingPhysics.splitTime(w) < CurlingPhysics.splitTime(w - 1), `weight ${w}`);
+    }
+    // The running clock: zero before the back line, final value from the hog line on
+    assert.equal(CurlingPhysics.splitTime(32, 1.5), 0);
+    assert.ok(CurlingPhysics.splitTime(32, 4) < CurlingPhysics.splitTime(32, 5));
+    assert.equal(CurlingPhysics.splitTime(32, 20), CurlingPhysics.splitTime(32));
+});
+
+test('both players get the same split time with the throw result', async () => {
+    const { red, yellow } = await startMatch();
+    throwStone(red, { weight: 32 });
+    const r = await red.next('throw_result');
+    const y = await yellow.next('throw_result');
+    assert.equal(r.splitTime.toFixed(2), '3.79');
+    assert.equal(y.splitTime, r.splitTime);
+    red.close(); yellow.close();
+});
 
 test('game start gives each player a seat token and a snapshot', async () => {
     const { red, yellow, code } = await startMatch();

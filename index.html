@@ -31,6 +31,13 @@
     <div id="game-container">
         <canvas id="curling-canvas"></canvas>
 
+        <!-- v131: split stopwatch (back line to hog line) -->
+        <div id="split-watch" role="status" aria-live="off">
+            <span class="split-label">Split</span>
+            <span id="split-time">0.00 s</span>
+            <span id="split-note"></span>
+        </div>
+
         <!-- Welcome screen - shown on first load -->
         <div id="welcome-screen">
             <div id="welcome-content">
