@@ -1,716 +1,48 @@
 // ============================================================
-// CURLING AI BOT — Realistic curling strategy engine
-// Plays as Yellow team with hammer/no-hammer decision trees
+// CURLING BOT — plays Yellow in 1-player games
+// The thinking is in bot-engine.js. This file connects it to the page:
+// reading the game, moving the sliders, throwing and sweeping.
 // ============================================================
 
 const CurlingBot = (() => {
-    // --------------------------------------------------------
-    // CONFIGURATION
-    // --------------------------------------------------------
-    const DIFFICULTY = {
-        easy: { aimError: 0.8, weightError: 10, perfectRate: 0.40, label: 'Easy' },
-        medium: { aimError: 0.4, weightError: 5, perfectRate: 0.60, label: 'Medium' },
-        hard: { aimError: 0.2, weightError: 3, perfectRate: 0.75, label: 'Hard' },
-    };
+    const Engine = CurlingEngine;
+    const THINK_MS = 1600;   // longest the bot may think
+    const SLICE_MS = 10;     // work this long, then let the page draw
+    const BOT = 1;           // Yellow in engine terms (Red = 0)
 
     let difficulty = 'medium';
     let isThinking = false;
+    let plan = null;         // { x, y } where the bot's stone should stop, or null for hits
+    let judgement = 0;       // how badly the sweepers misread this stone
 
-    // Shot type weight ranges (slider 0-100)
-    // NOTE: guard/draw are approximate references. Actual placement
-    // shots use weightForDistance() for physics-calibrated weight.
-    // These ranges are used by calculateAim's curl threshold.
-    const WEIGHT = {
-        guard: { min: 20, max: 35 },
-        draw: { min: 35, max: 55 },
-        control: { min: 55, max: 65 },
-        takeout: { min: 60, max: 75 },
-        peel: { min: 80, max: 100 },
-    };
+    const clamp = (val, min, max) => Math.max(min, Math.min(max, val));
+    const teamIndex = (team) => team === 'yellow' ? 1 : 0;
 
-    // --------------------------------------------------------
-    // UTILITY
-    // --------------------------------------------------------
-    function rand(min, max) {
-        return min + Math.random() * (max - min);
-    }
-
-    function gaussRandom() {
-        // Box-Muller transform for normally distributed random
-        let u = 0, v = 0;
-        while (u === 0) u = Math.random();
-        while (v === 0) v = Math.random();
-        return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
-    }
-
-    function distTo(x1, y1, x2, y2) {
-        return Math.sqrt((x1 - x2) ** 2 + (y1 - y2) ** 2);
-    }
-
-    function clamp(val, min, max) {
-        return Math.max(min, Math.min(max, val));
-    }
-
-    // --------------------------------------------------------
-    // PHYSICS-CALIBRATED WEIGHT LOOKUP (v122)
-    // --------------------------------------------------------
-    // One-time lookup table: for each weight 0-100, simulate a
-    // straight throw and record the stopping Y position.
-    let _stoppingLookup = null;
-
-    function buildStoppingLookup() {
-        if (_stoppingLookup) return _stoppingLookup;
-        _stoppingLookup = [];
-        const P = CurlingPhysics.POSITIONS;
-        const FRIC = CurlingPhysics.FRICTION;
-        const g = 9.81;
-        const dt = 1 / 240; // matches game PHYSICS_DT
-        const startY = P.hack + 1.0;
-
-        for (let w = 0; w <= 100; w++) {
-            const speed = CurlingPhysics.weightToSpeed(w);
-            let y = startY;
-            let vy = speed;
-            while (vy > 0.005) { // matches physics.js stop threshold
-                const mu = FRIC.getMu(vy);
-                vy -= mu * g * dt;
-                if (vy < 0) vy = 0;
-                y += vy * dt;
-            }
-            _stoppingLookup.push(y);
-        }
-        return _stoppingLookup;
-    }
-
-    function weightForDistance(targetY) {
-        const lookup = buildStoppingLookup();
-        if (targetY <= lookup[0]) return 0;
-        if (targetY >= lookup[100]) return 100;
-        let lo = 0, hi = 100;
-        while (hi - lo > 1) {
-            const mid = Math.floor((lo + hi) / 2);
-            if (lookup[mid] < targetY) lo = mid;
-            else hi = mid;
-        }
-        const loY = lookup[lo];
-        const hiY = lookup[hi];
-        const frac = (targetY - loY) / (hiY - loY || 1);
-        return lo + frac;
-    }
-
-    // Check if any friendly (bot) stone sits behind a target stone,
-    // meaning a hit on the target would likely knock it into our own stone.
-    // "Behind" = further from the hog line (higher y) and in a similar
-    // lateral lane (within ~2 stone diameters sideways).
-    function hasFriendlyBehind(target, board) {
-        const SR = CurlingPhysics.STONE.radius;
-        const dangerRadius = SR * 4; // lateral danger zone (~2 stone widths)
-        const dangerDepth = SR * 12; // how far behind to check (~1.7m)
-        for (const s of board.botStones) {
-            // "Behind" means the friendly stone is further up-ice (higher y)
-            const dy = s.y - target.y;
-            if (dy > 0 && dy < dangerDepth) {
-                // Check lateral proximity — is it in the knock-on path?
-                const dx = Math.abs(s.x - target.x);
-                if (dx < dangerRadius) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    // Find the best opponent stone to hit that does NOT have a friendly
-    // stone sitting behind it. Returns null if all targets have collateral risk.
-    function findSafeTarget(board) {
-        const oppInHouse = board.inHouseSorted.filter(s => s.team === 'red');
-        for (const opp of oppInHouse) {
-            if (!hasFriendlyBehind(opp.stone, board)) {
-                return opp.stone;
-            }
-        }
-        return null; // all targets have friendly stones behind them
-    }
-
-    // --------------------------------------------------------
-    // BOARD EVALUATION
-    // --------------------------------------------------------
-    function evaluateBoard(bridge) {
-        const gs = bridge.gameState;
-        const P = CurlingPhysics.POSITIONS;
-        const H = CurlingPhysics.HOUSE;
-        const SR = CurlingPhysics.STONE.radius;
-
-        const teeX = 0;
-        const teeY = P.farTeeLine;
-        const activeStones = gs.stones.filter(s => s.active);
-
-        // Categorize stones
-        const botStones = activeStones.filter(s => s.team === 'yellow');
-        const oppStones = activeStones.filter(s => s.team === 'red');
-
-        // Stones in house (within 12-foot)
-        const botInHouse = botStones.filter(s => distTo(s.x, s.y, teeX, teeY) <= H.twelveFoot + SR);
-        const oppInHouse = oppStones.filter(s => distTo(s.x, s.y, teeX, teeY) <= H.twelveFoot + SR);
-
-        // All sorted by distance to tee
-        const allSorted = activeStones.map(s => ({
-            stone: s,
-            dist: distTo(s.x, s.y, teeX, teeY),
-            team: s.team,
-        })).sort((a, b) => a.dist - b.dist);
-
-        const inHouseSorted = allSorted.filter(s => s.dist <= H.twelveFoot + SR);
-
-        // Shot stone (closest to button)
-        let shotStone = null;
-        let shotTeam = null;
-        if (inHouseSorted.length > 0) {
-            shotStone = inHouseSorted[0];
-            shotTeam = shotStone.team;
-        }
-
-        // How many points each team is currently scoring
-        let botScoring = 0;
-        let oppScoring = 0;
-        if (shotTeam) {
-            const otherDist = inHouseSorted.find(s => s.team !== shotTeam);
-            const otherD = otherDist ? otherDist.dist : Infinity;
-            for (const s of inHouseSorted) {
-                if (s.team === shotTeam && s.dist < otherD) {
-                    if (shotTeam === 'yellow') botScoring++;
-                    else oppScoring++;
-                }
-            }
-        }
-
-        // Guards (in play area between hog and house, not in 12-foot)
-        const isGuard = (s) => {
-            const d = distTo(s.x, s.y, teeX, teeY);
-            return s.y >= P.farHogLine && d > H.twelveFoot + SR;
-        };
-
-        const botGuards = botStones.filter(isGuard);
-        const oppGuards = oppStones.filter(isGuard);
-
-        // Center guards (within ~0.5m of center line)
-        const centerGuards = activeStones.filter(s =>
-            isGuard(s) && Math.abs(s.x) < 0.5
-        );
-
-        // Is center line blocked? (any stone between hog and house on center)
-        const centerBlocked = centerGuards.length > 0;
-
-        // FGZ status
-        const totalThrown = gs.redThrown + gs.yellowThrown;
-        const fgzActive = totalThrown < 5;
-
-        // Bot's stone number this end (1-8)
-        const botStoneNum = gs.yellowThrown + 1;
-
-        // Score differential (positive = bot ahead)
-        const scoreDiff = gs.yellowScore - gs.redScore;
-
-        // Has hammer?
-        const hasHammer = gs.hammer === 'yellow';
-
-        // Game-end awareness
-        const currentEnd = gs.currentEnd;
-        const totalEnds = gs.totalEnds;
-        const endsRemaining = totalEnds - currentEnd;
-        const isEarlyGame = currentEnd <= Math.floor(totalEnds * 0.4);   // ends 1-4 in 10-end game
-        const isMidGame = !isEarlyGame && currentEnd <= Math.floor(totalEnds * 0.7); // ends 5-7
-        const isLateGame = currentEnd > Math.floor(totalEnds * 0.7);     // ends 8-10
-        const isDesperateTrailing = scoreDiff < -3 && endsRemaining <= 2;
-
+    function readGame(gs) {
         return {
-            activeStones,
-            botStones,
-            oppStones,
-            botInHouse,
-            oppInHouse,
-            inHouseSorted,
-            shotStone,
-            shotTeam,
-            botScoring,
-            oppScoring,
-            botGuards,
-            oppGuards,
-            centerGuards,
-            centerBlocked,
-            fgzActive,
-            botStoneNum,
-            scoreDiff,
-            hasHammer,
-            teeX,
-            teeY,
-            totalThrown,
-            currentEnd,
-            totalEnds,
-            endsRemaining,
-            isEarlyGame,
-            isMidGame,
-            isLateGame,
-            isDesperateTrailing,
+            board: gs.stones.filter(s => s.active).map(s => ({ x: s.x, y: s.y, t: teamIndex(s.team) })),
+            team: BOT,
+            hammer: teamIndex(gs.hammer),
+            thrown: gs.redThrown + gs.yellowThrown,
+            score: [gs.redScore, gs.yellowScore],
+            endsLeft: Math.max(1, gs.totalEnds - gs.currentEnd + 1),
         };
     }
 
-    // --------------------------------------------------------
-    // SHOT SELECTION
-    // --------------------------------------------------------
-    function selectShot(board) {
-        if (board.hasHammer) {
-            return selectShotWithHammer(board);
-        } else {
-            return selectShotWithoutHammer(board);
-        }
-    }
-
-    // --- WITHOUT HAMMER (defensive — guards and draws first, contact shots rare) ---
-    function selectShotWithoutHammer(board) {
-        const n = board.botStoneNum;
-
-        // EARLY STONES (1-2): Always center guards
-        if (n <= 2) {
-            if (!board.centerBlocked || board.centerGuards.length < 2) {
-                return makeCenterGuard(board, n);
-            }
-            return makeDrawBehindGuard(board);
-        }
-
-        // MID STONES (3-4): Guards and draws — build the house
-        if (n <= 4) {
-            // Replace removed guards or add more if we don't have enough
-            if (board.centerGuards.filter(s => s.team === 'yellow').length === 0) {
-                return makeCenterGuard(board, n);
-            }
-            // Have guards? Come-around behind them into the house
-            if (board.botGuards.length > 0) {
-                return makeDrawBehindGuard(board);
-            }
-            // Guard our scoring stones if we have any
-            if (board.botScoring > 0 && board.botGuards.length < 2) {
-                return makeGuardOwnStone(board);
-            }
-            // Default: just draw to the house
-            return makeDrawToHouse(board);
-        }
-
-        // LATE STONES (5-6): Mostly draws, occasional guard
-        if (n <= 6) {
-            // Guard our scoring stones if unprotected
-            if (board.botScoring > 0 && board.botGuards.length < 2) {
-                return makeGuardOwnStone(board);
-            }
-            // Draw for more position — come-around or draw to house
-            if (board.botGuards.length > 0) {
-                return makeDrawBehindGuard(board);
-            }
-            return makeDrawToHouse(board);
-        }
-
-        // FINAL STONES (7-8): Draw to score, protect what we have
-        if (board.botScoring >= 2) {
-            return makeGuardOwnStone(board); // protect multi-point score
-        }
-        // Default: draw to the button to outscore them
-        if (board.botGuards.length > 0 && board.botScoring === 0) {
-            return makeDrawBehindGuard(board); // come-around behind our guard
-        }
-        return makeDrawToButton(board);
-    }
-
-    // --- WITH HAMMER (offensive — corner guards, draw around obstacles) ---
-    // Strategy: corner guards for position, draw around opponent guards
-    // into the house, save the button draw for the last stone.
-    // Almost never remove guards — just draw around them.
-    function selectShotWithHammer(board) {
-        const n = board.botStoneNum;
-
-        // If well ahead, play to blank the end (keep hammer)
-        const playBlank = board.scoreDiff >= 3 && n >= 6;
-
-        // EARLY STONES (1-2): Corner guards and draws
-        if (n <= 2) {
-            if (Math.random() < 0.5) {
-                return makeCornerGuard(board);
-            }
-            return makeDrawToHouse(board);
-        }
-
-        // MID STONES (3-4): Draw around guards into the house
-        if (n <= 4) {
-            // Corner guard to protect our scoring stones
-            if (board.botScoring > 0 && board.botGuards.length < 1) {
-                return makeCornerGuard(board);
-            }
-            // Draw into the house — curl around any guards in the way
-            return makeDrawToHouse(board);
-        }
-
-        // LATE STONES (5-6): Draw for scoring, guard own stones
-        if (n <= 6) {
-            // Guard our scoring stones off to the side
-            if (board.botScoring > 0 && board.botGuards.length < 1) {
-                return makeGuardOwnStone(board);
-            }
-            // Draw to the house or toward the button
-            return Math.random() < 0.4 ? makeDrawToButton(board) : makeDrawToHouse(board);
-        }
-
-        // FINAL STONES (7-8): Precision draw to the button
-        if (playBlank) {
-            return makeBlank(board);
-        }
-        return makeDrawToButton(board);
-    }
-
-    // --------------------------------------------------------
-    // SHOT CONSTRUCTORS
-    // --------------------------------------------------------
-    // Each returns { targetX, targetY, weight, spin, spinAmount, description }
-
-    function makeCenterGuard(board) {
-        // Place a guard on the center line between hog and house
-        const P = CurlingPhysics.POSITIONS;
-        const guardY = P.farHogLine + rand(1.5, 3.5);
-        const guardX = rand(-0.3, 0.3); // near center
-        return {
-            targetX: guardX,
-            targetY: guardY,
-            weight: weightForDistance(guardY),
-            spin: Math.random() > 0.5 ? 1 : -1,
-            spinAmount: rand(2.0, 3.5),
-            description: 'Center Guard',
-        };
-    }
-
-    function makeCornerGuard(board) {
-        // Place a guard off to one side (corner guard)
-        const side = Math.random() > 0.5 ? 1 : -1;
-        const P = CurlingPhysics.POSITIONS;
-        const guardY = P.farHogLine + rand(2.0, 4.0);
-        const guardX = side * rand(0.8, 1.5);
-        return {
-            targetX: guardX,
-            targetY: guardY,
-            weight: weightForDistance(guardY),
-            spin: -side, // curl toward center
-            spinAmount: rand(2.5, 3.5),
-            description: 'Corner Guard',
-        };
-    }
-
-    function makeDrawBehindGuard(board) {
-        // Draw behind a friendly guard into the house
-        const P = CurlingPhysics.POSITIONS;
-        const H = CurlingPhysics.HOUSE;
-
-        // Find a friendly guard to hide behind
-        const myGuards = board.botGuards;
-        if (myGuards.length > 0) {
-            const guard = myGuards[Math.floor(Math.random() * myGuards.length)];
-            // Target: behind the guard, inside the 8-foot
-            const targetX = guard.x + rand(-0.2, 0.2);
-            const targetY = P.farTeeLine + rand(-0.5, 0.5);
-            return {
-                targetX,
-                targetY,
-                weight: weightForDistance(targetY),
-                spin: targetX > 0 ? -1 : 1, // curl around guard
-                spinAmount: rand(2.5, 4.0),
-                description: 'Come-Around',
-            };
-        }
-
-        // No guard — just draw to house
-        return makeDrawToHouse(board);
-    }
-
-    function makeDrawToHouse(board) {
-        // Draw to a good scoring position in the house
-        const P = CurlingPhysics.POSITIONS;
-        const H = CurlingPhysics.HOUSE;
-
-        // Aim for 4-foot or 8-foot area, slightly off center
-        const side = Math.random() > 0.5 ? 1 : -1;
-        const targetX = side * rand(0.1, 0.8);
-        const targetY = P.farTeeLine + rand(-0.6, 0.6);
-
-        return {
-            targetX,
-            targetY,
-            weight: weightForDistance(targetY),
-            spin: -side,
-            spinAmount: rand(2.5, 3.5),
-            description: 'Draw',
-        };
-    }
-
-    function makeDrawToButton(board) {
-        // Precise draw aimed at the button for scoring
-        const P = CurlingPhysics.POSITIONS;
-        const targetY = P.farTeeLine + rand(-0.15, 0.15);
-        return {
-            targetX: rand(-0.15, 0.15),
-            targetY,
-            weight: weightForDistance(targetY),
-            spin: Math.random() > 0.5 ? 1 : -1,
-            spinAmount: rand(2.5, 3.5),
-            description: 'Draw to Button',
-        };
-    }
-
-    function makeGuardOwnStone(board) {
-        // Place a guard in front of our best scoring stone
-        const P = CurlingPhysics.POSITIONS;
-        const scoring = board.inHouseSorted.filter(s => s.team === 'yellow');
-        if (scoring.length > 0) {
-            const best = scoring[0].stone;
-            const guardY = Math.max(P.farHogLine + 0.5, best.y - rand(2.0, 4.0));
-            return {
-                targetX: best.x + rand(-0.2, 0.2),
-                targetY: guardY,
-                weight: weightForDistance(guardY),
-                spin: best.x > 0 ? -1 : 1,
-                spinAmount: rand(2.5, 3.5),
-                description: 'Guard Shot Stone',
-            };
-        }
-        return makeCenterGuard(board);
-    }
-
-    function makeTakeout(board) {
-        // FGZ safety: never attempt takeouts during free guard zone
-        if (board.fgzActive) {
-            return makeDrawToHouse(board);
-        }
-
-        // Hit an opponent stone, preferring targets that won't knock into our own stones
-        const oppInHouse = board.inHouseSorted.filter(s => s.team === 'red');
-        if (oppInHouse.length > 0) {
-            // Try to find a safe target first (no friendly behind)
-            const safeTarget = findSafeTarget(board);
-            if (safeTarget) {
-                return {
-                    targetX: safeTarget.x,
-                    targetY: safeTarget.y,
-                    weight: rand(WEIGHT.takeout.min, WEIGHT.takeout.max),
-                    spin: safeTarget.x > 0 ? -1 : 1,
-                    spinAmount: rand(2.0, 3.0),
-                    description: 'Takeout',
-                };
-            }
-            // All targets have friendly stones behind them —
-            // fall back to a freeze or draw instead of risking collateral
-            if (board.botGuards.length > 0) {
-                return makeFreeze(board);
-            }
-            return makeDrawToHouse(board);
-        }
-
-        // No opponent stone in house — only hit guards if they're protecting house stones
-        if (board.oppGuards.length > 0 && board.oppInHouse.length > 0) {
-            const guard = board.oppGuards[0];
-            if (!hasFriendlyBehind(guard, board)) {
-                return {
-                    targetX: guard.x,
-                    targetY: guard.y,
-                    weight: rand(WEIGHT.takeout.min, WEIGHT.takeout.max),
-                    spin: guard.x > 0 ? -1 : 1,
-                    spinAmount: rand(2.0, 3.0),
-                    description: 'Takeout Guard',
-                };
-            }
-            return makeDrawToHouse(board);
-        }
-
-        // Nothing to hit — draw instead
-        return makeDrawToHouse(board);
-    }
-
-    function makePeel(board) {
-        // FGZ safety: never peel guards during free guard zone
-        if (board.fgzActive) {
-            return makeDrawToHouse(board);
-        }
-        // Hit and remove opponent's center guard with lots of weight.
-        // Check for friendly stones behind the guard first.
-        const centerOppGuards = board.centerGuards.filter(s => s.team === 'red');
-        if (centerOppGuards.length > 0) {
-            // Find a center guard that doesn't have our stone behind it
-            for (const target of centerOppGuards) {
-                if (!hasFriendlyBehind(target, board)) {
-                    return {
-                        targetX: target.x,
-                        targetY: target.y,
-                        weight: rand(WEIGHT.peel.min, WEIGHT.peel.max),
-                        spin: target.x > 0 ? -1 : 1,
-                        spinAmount: rand(2.0, 2.5),
-                        description: 'Peel',
-                    };
-                }
-            }
-            // All center guards have friendly stones behind — draw instead
-            return makeDrawToHouse(board);
-        }
-        // Nothing to peel — draw instead
-        return makeDrawToHouse(board);
-    }
-
-    function makeBlank(board) {
-        // Throw through the house to blank the end (keep hammer)
-        const P = CurlingPhysics.POSITIONS;
-        // If opponent has stones in house, takeout first
-        const oppInHouse = board.inHouseSorted.filter(s => s.team === 'red');
-        if (oppInHouse.length > 0) {
-            return makeTakeout(board);
-        }
-        // Otherwise throw heavy through the house
-        return {
-            targetX: rand(-0.2, 0.2),
-            targetY: P.farTeeLine,
-            weight: rand(WEIGHT.peel.min, WEIGHT.peel.max),
-            spin: Math.random() > 0.5 ? 1 : -1,
-            spinAmount: rand(2.0, 2.5),
-            description: 'Throw-Through (Blank)',
-        };
-    }
-
-    function makeHitAndRoll(board) {
-        // FGZ safety: during free guard zone, only target stones in the house
-        // (guards between hog line and house are protected)
-        // Hit opponent stone with just enough weight to move it,
-        // our stone rolls to stay in the house after contact.
-        // Avoids targets with friendly stones behind them.
-        const oppInHouse = board.inHouseSorted.filter(s => s.team === 'red');
-        if (oppInHouse.length > 0) {
-            // Prefer a safe target (no friendly behind)
-            const safeTarget = findSafeTarget(board);
-            const target = safeTarget || null;
-            if (!target) {
-                // All targets have friendly stones behind — draw instead
-                return makeDrawToHouse(board);
-            }
-            // Offset aim slightly so our stone deflects toward center after contact
-            const offsetDir = target.x > 0 ? -1 : 1;
-            const offset = offsetDir * rand(0.04, 0.08);
-            return {
-                targetX: target.x + offset,
-                targetY: target.y,
-                weight: weightForDistance(target.y) + rand(6, 12), // just above draw weight
-                spin: target.x > 0 ? -1 : 1,
-                spinAmount: rand(2.5, 3.5),
-                description: 'Hit & Roll',
-            };
-        }
-        return makeDrawToHouse(board);
-    }
-
-    function makeFreeze(board) {
-        // Draw to rest right up against an opponent's stone in the house,
-        // making it hard to remove without sacrificing their stone
-        const SR = CurlingPhysics.STONE.radius;
-        const oppInHouse = board.inHouseSorted.filter(s => s.team === 'red');
-        if (oppInHouse.length > 0) {
-            const target = oppInHouse[0].stone;
-            const targetX = target.x + rand(-0.05, 0.05);
-            const targetY = target.y - (SR * 2 + rand(0.0, 0.05));
-            return {
-                targetX,
-                targetY,
-                weight: weightForDistance(targetY),
-                spin: targetX > 0 ? -1 : 1,
-                spinAmount: rand(2.5, 3.5),
-                description: 'Freeze',
-            };
-        }
-        return makeDrawToButton(board);
-    }
-
-    function makeTap(board) {
-        // Gentle bump — just above draw weight, nudges opponent stone
-        // without blasting it out. Both stones likely stay in play.
-        // Avoids targets with friendly stones behind them.
-        const oppInHouse = board.inHouseSorted.filter(s => s.team === 'red');
-        if (oppInHouse.length > 0) {
-            const safeTarget = findSafeTarget(board);
-            const target = safeTarget || null;
-            if (!target) {
-                // All targets have friendly stones behind — draw instead
-                return makeDrawToHouse(board);
-            }
-            return {
-                targetX: target.x,
-                targetY: target.y,
-                weight: weightForDistance(target.y) + rand(3, 6), // just above draw weight
-                spin: target.x > 0 ? -1 : 1,
-                spinAmount: rand(2.5, 3.5),
-                description: 'Tap',
-            };
-        }
-        return makeDrawToHouse(board);
-    }
-
-    // --------------------------------------------------------
-    // AIM CALCULATION
-    // --------------------------------------------------------
-    // Convert a target position to an aim angle and weight setting
-    function calculateAim(shot) {
-        const P = CurlingPhysics.POSITIONS;
-        const startX = 0;
-        const startY = P.hack + 1.0;
-
-        const dx = shot.targetX - startX;
-        const dy = shot.targetY - startY;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-
-        // Base aim angle (straight line to target)
-        let aimDeg = Math.atan2(dx, dy) * (180 / Math.PI);
-
-        // For draw shots (low weight), offset aim to account for curl
-        // The stone will curl into the target, so we aim to the opposite side
-        if (shot.weight < WEIGHT.control.min) {
-            // Estimate curl amount based on weight and spin
-            const speed = CurlingPhysics.weightToSpeed(shot.weight);
-            // Empirical: at draw weight with 3 rotations, curl is roughly 0.8-1.2m
-            // Heavier = less curl, lighter = more curl
-            const curlEstimate = 0.5 * (3.0 / speed) * (shot.spinAmount / 3.0);
-            const curlOffsetDeg = Math.atan2(curlEstimate, dist) * (180 / Math.PI);
-
-            // Curl direction: spin=1 (CW) curls right (+x), spin=-1 (CCW) curls left (-x)
-            // So aim to the OPPOSITE side of where curl will go
-            aimDeg -= shot.spin * curlOffsetDeg;
-        }
-
-        // Clamp aim to slider range
-        aimDeg = clamp(aimDeg, -5, 5);
-
-        return aimDeg;
-    }
-
-    // --------------------------------------------------------
-    // ERROR / IMPERFECTION
-    // --------------------------------------------------------
-    function applyError(aimDeg, weightPct, spinAmount) {
-        const d = DIFFICULTY[difficulty];
-
-        // Chance of a perfect shot
-        if (Math.random() < d.perfectRate) {
-            // Small micro-error even on "perfect" shots
-            return {
-                aim: aimDeg + gaussRandom() * d.aimError * 0.15,
-                weight: weightPct + gaussRandom() * d.weightError * 0.15,
-                spinAmount: spinAmount,
-            };
-        }
-
-        // Normal error
-        return {
-            aim: aimDeg + gaussRandom() * d.aimError,
-            weight: weightPct + gaussRandom() * d.weightError,
-            spinAmount: spinAmount + gaussRandom() * 0.3,
-        };
+    // Think in short slices so the page stays smooth on phones
+    function decide(game, done) {
+        const started = performance.now();
+        const search = Engine.think(game, {
+            level: difficulty,
+            deadline: () => performance.now() - started > THINK_MS,
+        });
+        (function slice() {
+            const until = performance.now() + SLICE_MS;
+            let r;
+            do { r = search.next(); } while (!r.done && performance.now() < until);
+            if (r.done) done(r.value.shot, performance.now() - started);
+            else setTimeout(slice, 0);
+        })();
     }
 
     // --------------------------------------------------------
@@ -727,7 +59,7 @@ const CurlingBot = (() => {
 
         const targetAim = clamp(aim, -5, 5);
         const targetWeight = clamp(weight, 0, 100);
-        const targetSpin = clamp(spinAmount, 2, 5);
+        const targetSpin = clamp(spinAmount, 2.5, 5);
 
         // Set spin direction immediately
         if (spin >= 0) {
@@ -780,320 +112,103 @@ const CurlingBot = (() => {
     }
 
     // --------------------------------------------------------
-    // BOT SWEEP LOGIC
+    // SWEEPING
     // --------------------------------------------------------
+    // Picture where the stone ends up with no, light and hard sweeping, and
+    // call for whichever leaves the best result. Sweepers misjudge weight a
+    // little, more so on the lower levels.
+    const SWEEP_MISREAD = { medium: 0.025, hard: 0.01 };
+    let nextSweepCheck = 0;
+    let sweepCall = 'none';
+
     function decideSweep(bridge) {
         const gs = bridge.gameState;
         const stone = gs.deliveredStone;
-        if (!stone || !stone.moving || stone.team !== 'yellow') return 'none';
+        if (!stone || !stone.moving || stone.team !== 'yellow' || difficulty === 'easy') return 'none';
+        // Sweep only our stone, in front of the tee line, before it hits anything
+        if (stone.y < 18 || stone.y > CurlingPhysics.POSITIONS.farTeeLine || stone.hasHitStone) return 'none';
 
-        const P = CurlingPhysics.POSITIONS;
-        const H = CurlingPhysics.HOUSE;
-        const teeY = P.farTeeLine;
-        const speed = Math.sqrt(stone.vx ** 2 + stone.vy ** 2);
+        const now = performance.now();
+        if (now < nextSweepCheck) return sweepCall;
+        nextSweepCheck = now + 200;
 
-        // Only sweep our own stones when they're past the near hog line
-        if (stone.y < P.nearHogLine) return 'none';
+        const live = gs.stones.filter(s => s.active);
+        const me = live.indexOf(stone);
+        const stones = live.map(s => ({
+            x: s.x, y: s.y, vx: s.vx, vy: s.vy, omega: s.omega, t: teamIndex(s.team),
+        }));
+        stones[me].vx *= 1 + judgement;
+        stones[me].vy *= 1 + judgement;
 
-        // Calculate where stone roughly will end up
-        // Simple estimation: distance remaining at current speed with friction
-        const estStopDist = speed * speed / (2 * CurlingPhysics.FRICTION.getMu(speed) * 9.81); // v²/(2μg)
-        const estStopY = stone.y + estStopDist * (stone.vy / Math.max(speed, 0.01));
-
-        // Sweep strategy depends on shot type
-        if (speed > 2.5) {
-            // Takeout/peel — sweep to keep it straight and fast
-            if (Math.abs(stone.x) > 1.2) {
-                return 'hard'; // going wide, sweep to straighten
-            }
-            return 'light';
-        }
-
-        // Draw weight — sweep if it looks like it'll be short
-        if (estStopY < teeY - H.twelveFoot) {
-            return 'hard'; // going to be short of the house
-        }
-        if (estStopY < teeY - H.fourFoot) {
-            return 'light'; // might be a little short
-        }
-
-        // If it's going to be through the house, don't sweep
-        if (estStopY > P.farBackLine) {
-            return 'none';
-        }
-
-        return 'none';
-    }
-
-    // --------------------------------------------------------
-    // MULTI-SHOT LOOKAHEAD (Hard mode)
-    // --------------------------------------------------------
-
-    // Heuristic board score from bot's perspective (higher = better for bot)
-    function scoreBoard(board) {
-        let score = 0;
-
-        // Points for scoring stones
-        score += board.botScoring * 10;
-        score -= board.oppScoring * 10;
-
-        // Bonus for having shot stone
-        if (board.shotTeam === 'yellow') score += 15;
-        else if (board.shotTeam === 'red') score -= 15;
-
-        // Guards
-        score += board.botGuards.length * 3;
-        score -= board.oppGuards.length * 2;
-
-        // Stones in house (presence)
-        score += board.botInHouse.length * 2;
-        score -= board.oppInHouse.length * 2;
-
-        // Hammer advantage in late game
-        if (board.hasHammer && board.isLateGame) score += 5;
-
-        return score;
-    }
-
-    // Generate 3-4 candidate shots for the current board
-    function generateCandidateShots(board) {
-        const primary = selectShot(board);
-        const candidates = [primary];
-
-        // Add alternative shots based on situation
-        const oppInHouse = board.inHouseSorted.filter(s => s.team === 'red');
-
-        // Always consider a draw to the button
-        if (primary.description !== 'Draw to Button') {
-            candidates.push(makeDrawToButton(board));
-        }
-
-        // Consider a guard if we're not already guarding
-        if (primary.description !== 'Center Guard' && primary.description !== 'Guard Shot Stone') {
-            if (board.botScoring > 0) {
-                candidates.push(makeGuardOwnStone(board));
+        const game = readGame(gs);
+        const ctx = { hammer: game.hammer, values: Engine.outcomeValues(game) };
+        let best = -Infinity;
+        for (const level of ['none', 'light', 'hard']) {
+            const after = Engine.finish(stones, me, level);
+            let v;
+            if (plan) {
+                const mine = after.find(s => s.me);
+                v = mine ? -Math.hypot(mine.x - plan.x, mine.y - plan.y) : -10;
             } else {
-                candidates.push(makeCenterGuard(board));
+                v = 1 - Engine.evaluate(after, ctx, game.thrown);
             }
+            if (level === 'none') v += plan ? 0.1 : 0.01; // don't sweep for nothing
+            if (v > best) { best = v; sweepCall = level; }
         }
-
-        // Only consider contact shots (takeout, hit-and-roll) when FGZ is NOT active
-        if (!board.fgzActive) {
-            if (oppInHouse.length > 0 && primary.description !== 'Takeout' && primary.description !== 'Hit & Roll') {
-                candidates.push(makeTakeout(board));
-            }
-        }
-
-        // Consider a freeze if opponent has shot stone
-        if (board.shotTeam === 'red' && primary.description !== 'Freeze') {
-            candidates.push(makeFreeze(board));
-        }
-
-        // Limit to 4 candidates
-        return candidates.slice(0, 4);
-    }
-
-    // Estimate outcome of a shot without physics simulation
-    function estimateShotOutcome(shot, board) {
-        const P = CurlingPhysics.POSITIONS;
-        const H = CurlingPhysics.HOUSE;
-        const SR = CurlingPhysics.STONE.radius;
-        const teeX = board.teeX;
-        const teeY = board.teeY;
-        const d = DIFFICULTY[difficulty];
-
-        // Clone stone arrays for simulation
-        let botStones = board.botStones.map(s => ({ x: s.x, y: s.y, team: s.team, active: true }));
-        let oppStones = board.oppStones.map(s => ({ x: s.x, y: s.y, team: s.team, active: true }));
-
-        const desc = shot.description;
-
-        if (desc === 'Takeout' || desc === 'Takeout Guard' || desc === 'Peel') {
-            // Remove the target opponent stone, our stone goes through
-            if (oppStones.length > 0) {
-                const target = oppStones.reduce((closest, s) => {
-                    const d1 = distTo(s.x, s.y, shot.targetX, shot.targetY);
-                    const d2 = distTo(closest.x, closest.y, shot.targetX, shot.targetY);
-                    return d1 < d2 ? s : closest;
-                });
-                oppStones = oppStones.filter(s => s !== target);
-            }
-        } else if (desc === 'Hit & Roll') {
-            // Remove target, add our stone near the tee
-            if (oppStones.length > 0) {
-                const target = oppStones.reduce((closest, s) => {
-                    const d1 = distTo(s.x, s.y, shot.targetX, shot.targetY);
-                    const d2 = distTo(closest.x, closest.y, shot.targetX, shot.targetY);
-                    return d1 < d2 ? s : closest;
-                });
-                oppStones = oppStones.filter(s => s !== target);
-                // Our stone rolls to a nearby position
-                botStones.push({ x: shot.targetX + rand(-0.3, 0.3), y: teeY + rand(-0.3, 0.3), team: 'yellow', active: true });
-            }
-        } else if (desc === 'Freeze') {
-            // Add our stone touching the target
-            botStones.push({ x: shot.targetX, y: shot.targetY - SR * 2, team: 'yellow', active: true });
-        } else if (desc === 'Tap') {
-            // Nudge opponent stone back, both stay
-            botStones.push({ x: shot.targetX, y: shot.targetY, team: 'yellow', active: true });
-        } else {
-            // Draw/Guard/Button — add our stone at target position
-            botStones.push({ x: shot.targetX, y: shot.targetY, team: 'yellow', active: true });
-        }
-
-        // Apply accuracy factor — hard mode has high accuracy but not perfect
-        // Chance that the shot misses badly
-        if (Math.random() > d.perfectRate) {
-            // Missed shot — reduce the benefit
-            return scoreBoard(board); // No change from current position
-        }
-
-        // Build a pseudo-board for scoring
-        const allStones = [...botStones, ...oppStones].filter(s => s.active);
-        const allSorted = allStones.map(s => ({
-            stone: s,
-            dist: distTo(s.x, s.y, teeX, teeY),
-            team: s.team,
-        })).sort((a, b) => a.dist - b.dist);
-
-        const inHouseSorted = allSorted.filter(s => s.dist <= H.twelveFoot + SR);
-
-        let shotTeam = null;
-        let newBotScoring = 0;
-        let newOppScoring = 0;
-        if (inHouseSorted.length > 0) {
-            shotTeam = inHouseSorted[0].team;
-            const otherDist = inHouseSorted.find(s => s.team !== shotTeam);
-            const otherD = otherDist ? otherDist.dist : Infinity;
-            for (const s of inHouseSorted) {
-                if (s.team === shotTeam && s.dist < otherD) {
-                    if (shotTeam === 'yellow') newBotScoring++;
-                    else newOppScoring++;
-                }
-            }
-        }
-
-        const isGuard = (s) => {
-            const d = distTo(s.x, s.y, teeX, teeY);
-            return s.y >= P.farHogLine && d > H.twelveFoot + SR;
-        };
-
-        const newBotGuards = botStones.filter(isGuard);
-        const newOppGuards = oppStones.filter(isGuard);
-
-        let score = 0;
-        score += newBotScoring * 10;
-        score -= newOppScoring * 10;
-        if (shotTeam === 'yellow') score += 15;
-        else if (shotTeam === 'red') score -= 15;
-        score += newBotGuards.length * 3;
-        score -= newOppGuards.length * 2;
-        score += botStones.filter(s => distTo(s.x, s.y, teeX, teeY) <= H.twelveFoot + SR).length * 2;
-        score -= oppStones.filter(s => distTo(s.x, s.y, teeX, teeY) <= H.twelveFoot + SR).length * 2;
-
-        return score;
-    }
-
-    // Estimate opponent's best response score (from opponent's perspective)
-    function estimateOpponentBestResponse(board, myShot) {
-        // After our shot, what's the best the opponent can do?
-        // Generate a few opponent shot ideas and pick their best
-        const P = CurlingPhysics.POSITIONS;
-        const H = CurlingPhysics.HOUSE;
-        const SR = CurlingPhysics.STONE.radius;
-        const teeX = board.teeX;
-        const teeY = board.teeY;
-
-        // Simplified: opponent will either takeout our best stone, draw to button, or guard
-        const oppResponses = [];
-
-        // Response 1: Takeout our closest stone in house
-        const botInHouse = board.botInHouse;
-        if (botInHouse.length > 0) {
-            oppResponses.push(-5); // Opponent removes one of our stones — hurts us
-        }
-
-        // Response 2: Draw to button
-        oppResponses.push(-3); // Opponent draws to button — slightly hurts us
-
-        // Response 3: Guard
-        oppResponses.push(-1); // Opponent places a guard — minimal impact
-
-        // Return the worst case for us (best for opponent)
-        return Math.min(...oppResponses);
-    }
-
-    // Select shot with 2-shot lookahead for hard mode
-    function selectShotWithLookahead(board) {
-        const candidates = generateCandidateShots(board);
-
-        let bestShot = candidates[0];
-        let bestScore = -Infinity;
-
-        for (const shot of candidates) {
-            // Estimate our resulting board score
-            const ourScore = estimateShotOutcome(shot, board);
-
-            // Estimate opponent's best response penalty
-            const oppPenalty = estimateOpponentBestResponse(board, shot);
-
-            const totalScore = ourScore + oppPenalty;
-
-            if (totalScore > bestScore) {
-                bestScore = totalScore;
-                bestShot = shot;
-            }
-        }
-
-        return bestShot;
+        return sweepCall;
     }
 
     // --------------------------------------------------------
-    // MAIN: TAKE TURN
+    // TAKE TURN
     // --------------------------------------------------------
     function takeTurn(bridge) {
         if (isThinking) return;
         isThinking = true;
 
-        // Show thinking indicator
         const thinkingEl = document.getElementById('bot-thinking');
         if (thinkingEl) thinkingEl.style.display = 'flex';
 
-        // Evaluate the board
-        const board = evaluateBoard(bridge);
+        const gs = bridge.gameState;
+        const game = readGame(gs);
+        // If the player leaves, restarts or switches mode meanwhile, drop the throw
+        const stillOurTurn = () => {
+            const g = bridge.gameState; // a new game is a new object
+            return g === gs && g.botMode && !g.onlineMode &&
+                g.currentTeam === 'yellow' && g.redThrown + g.yellowThrown === game.thrown;
+        };
+        // The player may be watching a replay: wait for it, then carry on
+        const whenReady = (go) => {
+            if (!stillOurTurn()) return stop();
+            if (gs.phase !== 'aiming' || gs.isReplaying) return setTimeout(() => whenReady(go), 300);
+            go();
+        };
+        const stop = () => {
+            isThinking = false;
+            if (thinkingEl) thinkingEl.style.display = 'none';
+        };
 
-        // Select a shot (hard mode uses lookahead)
-        const shot = (difficulty === 'hard')
-            ? selectShotWithLookahead(board)
-            : selectShot(board);
+        decide(game, (shot, ms) => whenReady(() => {
+            // Draws and guards have a spot to sweep to; hits are judged on the result
+            const after = Engine.play(game.board, BOT, game.thrown, shot);
+            const mine = after.length === game.board.length + 1 ? after[after.length - 1] : null;
+            const undisturbed = game.board.every((s, i) => after[i] && after[i].x === s.x && after[i].y === s.y);
+            plan = mine && undisturbed ? { x: mine.x, y: mine.y } : null;
+            judgement = (Math.random() * 2 - 1) * (SWEEP_MISREAD[difficulty] || 0);
+            sweepCall = 'none';
+            nextSweepCheck = 0;
 
-        // Calculate aim
-        const aimDeg = calculateAim(shot);
+            const thrown = Engine.withError(shot, Engine.throwError(Engine.SKILL[difficulty]));
+            console.log(`[Bot] ${shot.name}: aim=${thrown.aim.toFixed(2)}° weight=${thrown.weight}% ` +
+                `spin=${thrown.spin > 0 ? 'CW' : 'CCW'} rot=${thrown.turns} (${ms.toFixed(0)} ms)`);
 
-        // Apply difficulty-based error
-        const final = applyError(aimDeg, shot.weight, shot.spinAmount);
-
-        // Clamp values
-        final.aim = clamp(final.aim, -5, 5);
-        final.weight = clamp(final.weight, 0, 100);
-        final.spinAmount = clamp(final.spinAmount, 2, 5);
-
-        console.log(`[Bot] ${shot.description}: aim=${final.aim.toFixed(2)}° weight=${final.weight.toFixed(0)}% spin=${shot.spin > 0 ? 'CW' : 'CCW'} rot=${final.spinAmount.toFixed(1)}`);
-
-        // Animate sliders then throw
-        setTimeout(() => {
-            animateSliders(final.aim, final.weight, shot.spin, final.spinAmount, () => {
-                // Brief pause then throw
-                setTimeout(() => {
-                    isThinking = false;
-                    if (thinkingEl) thinkingEl.style.display = 'none';
-
-                    // Trigger the throw
+            animateSliders(thrown.aim, thrown.weight, thrown.spin, thrown.turns, () => {
+                setTimeout(() => whenReady(() => {
+                    stop();
                     document.getElementById('throw-btn').disabled = false;
                     document.getElementById('throw-btn').click();
-                }, 300);
+                }), 300);
             });
-        }, 400); // initial thinking delay
+        }));
     }
 
     // --------------------------------------------------------
@@ -1103,10 +218,9 @@ const CurlingBot = (() => {
         takeTurn,
         decideSweep,
         setDifficulty(d) {
-            if (DIFFICULTY[d]) difficulty = d;
+            if (Engine.SKILL[d]) difficulty = d;
         },
         getDifficulty() { return difficulty; },
         isThinking() { return isThinking; },
-        DIFFICULTY,
     };
 })();

@@ -235,19 +235,19 @@
 
     // --------------------------------------------------------
     // ON-SCREEN DEBUG LOG (for mobile debugging)
-    // Triple-tap on beta version text to activate.
+    // Triple-tap on the version number (settings menu) to activate.
     // --------------------------------------------------------
     const DebugPanel = (() => {
         const MAX_LINES = 500;
         let _enabled = false;
         const _lines = [];
 
-        // Triple-tap gesture on beta version text to toggle
+        // Triple-tap gesture on the version number (settings menu) to toggle
         let _tapCount = 0;
         let _tapTimer = null;
-        const betaEl = document.getElementById('beta-version');
-        if (betaEl) {
-            betaEl.addEventListener('click', () => {
+        const versionEl = document.getElementById('app-version');
+        if (versionEl) {
+            versionEl.addEventListener('click', () => {
                 _tapCount++;
                 if (_tapTimer) clearTimeout(_tapTimer);
                 _tapTimer = setTimeout(() => { _tapCount = 0; }, 600);
@@ -313,7 +313,7 @@
         function copyLogs() {
             const header = '=== Online Curling Debug Log ===\n'
                 + 'Exported: ' + new Date().toISOString() + '\n'
-                + 'Version: ' + (document.getElementById('beta-version')?.textContent || '?') + '\n'
+                + 'Version: ' + (document.getElementById('app-version')?.textContent || '?') + '\n'
                 + 'UA: ' + navigator.userAgent + '\n'
                 + 'Lines: ' + _lines.length + '/' + MAX_LINES + '\n'
                 + '======================================\n\n';
@@ -888,6 +888,14 @@
             container = document.createElement('div');
             container.id = 'game-toast-container';
             document.body.appendChild(container);
+        }
+        // v133: Sit over the ice, never over the controls (on phones they are
+        // below the ice, so a bottom toast used to cover the sweep button)
+        const ice = canvas.getBoundingClientRect();
+        if (ice.width > 0) {
+            container.style.left = (ice.left + ice.width / 2) + 'px';
+            container.style.width = Math.min(440, ice.width - 24) + 'px';
+            container.style.bottom = (window.innerHeight - ice.bottom + 12) + 'px';
         }
         const toast = document.createElement('div');
         toast.className = 'game-toast';
@@ -6179,13 +6187,13 @@
     // INIT
     // --------------------------------------------------------
 
-    // Auto-set beta version from service worker cache name (single source of truth: sw.js)
+    // Auto-set version from service worker cache name (single source of truth: sw.js)
     if ('caches' in window) {
         caches.keys().then(names => {
             const curlingCache = names.find(n => n.startsWith('curling-v'));
             if (curlingCache) {
                 const ver = curlingCache.replace('curling-', '');
-                const el = document.getElementById('beta-version');
+                const el = document.getElementById('app-version');
                 if (el) el.textContent = ver;
             }
         }).catch(() => { });

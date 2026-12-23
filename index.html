@@ -21,12 +21,6 @@
 </head>
 
 <body>
-    <!-- Beta notice -->
-    <div id="beta-notice">
-        <button id="beta-close" aria-label="Close" onclick="document.getElementById('beta-notice').classList.add('hidden')">&times;</button>
-        <strong>Beta</strong> &mdash; This game is still in active development. You may encounter bugs or unexpected behavior. Thanks for your patience!
-        <span id="beta-version"></span>
-    </div>
 
     <div id="game-container">
         <canvas id="curling-canvas"></canvas>
@@ -90,6 +84,7 @@
                     </div>
                     <label id="split-setting"><span>Split timer</span><input type="checkbox" id="split-toggle" checked></label>
                     <button class="turn-alerts-btn settings-alerts-btn" style="display:none;">&#128276; Turn on turn alerts</button>
+                    <div id="app-version"></div>
                 </div>
             </div>
             <!-- v132: one-tap jump to your other games -->
@@ -508,6 +503,7 @@
         </div>
     </div>
     <script src="physics.js"></script>
+    <script src="bot-engine.js"></script>
     <script src="bot.js"></script>
     <script src="network.js"></script>
     <script src="game.js"></script>
