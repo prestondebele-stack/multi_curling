@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const WebSocket = require('ws');
+const CurlingPhysics = require('../physics.js');
 
 const PORT = 3900 + Math.floor(Math.random() * 90);
 const URL = `ws://127.0.0.1:${PORT}`;
@@ -136,6 +137,39 @@ function throwStone(c, opts = {}) {
 }
 
 // ---------------- tests ----------------
+
+test('split time: a button draw reads 3.80 s and heavier throws are always faster', () => {
+    // Where does an unswept, straight stone of this weight stop?
+    const stopY = (w) => {
+        const st = [{ x: 0, y: CurlingPhysics.SPLIT.startY, vx: 0, vy: CurlingPhysics.weightToSpeed(w), omega: 0, angle: 0, active: true, moving: true }];
+        while (CurlingPhysics.simulate(st, 1 / 240, 'none'));
+        return st[0].y;
+    };
+    let lo = 0, hi = 100;
+    for (let i = 0; i < 25; i++) {
+        const mid = (lo + hi) / 2;
+        if (stopY(mid) < CurlingPhysics.POSITIONS.farTeeLine) lo = mid; else hi = mid;
+    }
+    assert.equal(CurlingPhysics.splitTime(lo).toFixed(2), '3.80');
+
+    for (let w = 1; w <= 100; w++) {
+        assert.ok(CurlingPhysics.splitTime(w) < CurlingPhysics.splitTime(w - 1), `weight ${w}`);
+    }
+    // The running clock: zero before the back line, final value from the hog line on
+    assert.equal(CurlingPhysics.splitTime(32, 1.5), 0);
+    assert.ok(CurlingPhysics.splitTime(32, 4) < CurlingPhysics.splitTime(32, 5));
+    assert.equal(CurlingPhysics.splitTime(32, 20), CurlingPhysics.splitTime(32));
+});
+
+test('both players get the same split time with the throw result', async () => {
+    const { red, yellow } = await startMatch();
+    throwStone(red, { weight: 32 });
+    const r = await red.next('throw_result');
+    const y = await yellow.next('throw_result');
+    assert.equal(r.splitTime.toFixed(2), '3.79');
+    assert.equal(y.splitTime, r.splitTime);
+    red.close(); yellow.close();
+});
 
 test('game start gives each player a seat token and a snapshot', async () => {
     const { red, yellow, code } = await startMatch();
@@ -340,6 +374,61 @@ test('evicted game reloads from the database with identical state', async () => 
     assert.deepEqual(rec.gameState.settledStones.map(s => [s.team, s.x.toFixed(4), s.y.toFixed(4)]),
         res.stones.map(s => [s.team, s.x.toFixed(4), s.y.toFixed(4)]));
     r2.close(); red.close(); yellow.close();
+});
+
+test('jumping straight between games keeps both games and tells the opponents', async () => {
+    const { red: me, yellow: ann, code: codeA } = await startMatch();
+    assert.equal(me.start.gameState.persisted, true);
+
+    // Step out of game A on MY turn: Ann is told, and I'm not pinged about it
+    me.send({ type: 'leave_current_game' });
+    await me.next('game_left');
+    await ann.next('game_mode_changed', m => m.mode === 'async');
+
+    // Start game B with Bob
+    const bob = await newUser('bob');
+    me.send({ type: 'join_queue' });
+    bob.send({ type: 'join_queue' });
+    const startB = await me.next('game_start');
+    await bob.next('game_start');
+    const codeB = startB.roomCode;
+    assert.notEqual(codeB, codeA);
+    const keepAlive = setInterval(() => { for (const c of [me, ann, bob]) c.send({ type: 'ping' }); }, 300);
+    if (startB.yourTeam === 'red') {
+        throwStone(me);
+        await me.next('throw_result');
+        await bob.next('throw_result');
+    }
+
+    // Jump B -> A without leaving first
+    me.send({ type: 'resume_game', code: codeA, authToken: me.token });
+    const inA = await me.next('reconnected');
+    assert.equal(inA.roomCode, codeA);
+    assert.equal(inA.gameState.currentTeam, 'red');
+    await bob.next('game_mode_changed', m => m.mode === 'async');
+    assert.equal(pushes.some(p => p.kind === 'turn' && p.gameCode === codeA), false, 'no push for a turn I walked away from');
+
+    // Bob plays in B while I'm in A: my list is refreshed, my board is not touched
+    me.drop('throw_result');
+    throwStone(bob);
+    await bob.next('throw_result');
+    await me.next('my_games_changed');
+    assert.equal(me.has('throw_result'), false);
+
+    // Both games are listed, and A still plays normally
+    me.send({ type: 'get_my_games' });
+    const list = await me.next('my_games');
+    assert.deepEqual(list.games.map(g => g.gameCode).sort(), [codeA, codeB].sort());
+    throwStone(me);
+    assert.equal((await me.next('throw_result')).redThrown, 1);
+
+    // ...and jump back to B on my turn there
+    me.send({ type: 'resume_game', code: codeB, authToken: me.token });
+    const inB = await me.next('reconnected');
+    assert.equal(inB.roomCode, codeB);
+    assert.equal(inB.gameState.currentTeam, startB.yourTeam);
+    clearInterval(keepAlive);
+    me.close(); ann.close(); bob.close();
 });
 
 test('old socket closing late does not mark the user offline', async () => {

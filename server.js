@@ -479,6 +479,7 @@ function buildSnapshot(room, idx) {
         lastPreThrowStones: s.lastPreThrowStones,
         lastThrowerTeam: s.lastThrowerTeam || null,
         mode: room.isAsync ? 'async' : 'live',
+        persisted: !!room.persisted, // v132: can be left and resumed from My Games
         opponentOnline: idx === 0 || idx === 1 ? isOpen(room.players[1 - idx]) : undefined,
         opponentActive: idx === 0 || idx === 1 ? isSeatActive(room, 1 - idx) : undefined,
     };
@@ -525,6 +526,33 @@ async function getSeatInfo(room, idx) {
 // Put `ws` into seat `slot`, evicting whatever socket was there (a zombie from
 // before an app switch, or the same user on another tab/device), then send the
 // full authoritative state. Never moves anyone into the other team's seat.
+// v132: A player deliberately steps out of a game (My Games button, or jumping
+// straight to another game). The game stays; the opponent is told.
+function detachSeat(room, idx) {
+    const s = room.state;
+    room.players[idx] = null;
+    room.inactiveSince[idx] = Date.now();
+    if (s.throwInProgress && teamOf(idx) === s.currentTeam) s.liveSweepLevel = 'none';
+    if (!room.persisted) return;
+    // They just saw that it's their turn — don't ping them about it right away
+    if (s.phase === 'playing' && !s.throwInProgress && s.currentTeam === teamOf(idx)) {
+        markPushed(room, `turn:${s.seq}:${idx}`);
+    }
+    persistRoom(room);
+    if (!room.isAsync && s.phase !== 'finished') convertToAsync(room, idx, 'left');
+    else send(room.players[1 - idx], { type: 'opponent_presence', online: false });
+}
+
+// v132: Tell players who are connected but NOT in this room that their game
+// list changed, so the in-game switcher and My Games stay current.
+function nudgeMyGames(room) {
+    for (let idx = 0; idx < 2; idx++) {
+        const uid = seatUserId(room, idx);
+        const sock = uid ? onlineUsers.get(uid) : null;
+        if (isOpen(sock) && playerRooms.get(sock) !== room.code) send(sock, { type: 'my_games_changed' });
+    }
+}
+
 async function rejoinSeat(ws, room, slot, session) {
     const old = room.players[slot];
     if (old && old !== ws) {
@@ -537,7 +565,7 @@ async function rejoinSeat(ws, room, slot, session) {
         const prevRoom = rooms.get(prevCode);
         if (prevRoom) {
             const pi = getPlayerIndex(prevRoom, ws);
-            if (pi !== -1) prevRoom.players[pi] = null;
+            if (pi !== -1) detachSeat(prevRoom, pi);
         }
     }
 
@@ -1189,6 +1217,7 @@ function onThrowSettled(room, team, throwParams, preThrowStones, result, throwSe
             hammer: s.hammer,
             endScores: s.endScores,
             throwParams,
+            splitTime: CurlingPhysics.splitTime(throwParams.weight), // v131
             preThrowStones,
             sweepTimeline: s.sweepTimeline || [],
             hogViolation: result.hogViolation,
@@ -1201,7 +1230,7 @@ function onThrowSettled(room, team, throwParams, preThrowStones, result, throwSe
     delete s.sweepTimeline;
 
     safe('record', () => { if (gameOver) recordRoomResult(room); });
-    safe('persist', () => { persistRoom(room, { isMove: true }); });
+    safe('persist', () => { persistRoom(room, { isMove: true }).finally(() => nudgeMyGames(room)); });
     safe('notify', () => { if (gameOver) pushGameOver(room); else maybePushTurn(room); });
 }
 
@@ -1777,16 +1806,7 @@ async function handleMessage(ws, message) {
             playerRooms.delete(ws);
             if (room) {
                 const playerIdx = getPlayerIndex(room, ws);
-                if (playerIdx !== -1) {
-                    room.players[playerIdx] = null;
-                    room.inactiveSince[playerIdx] = Date.now();
-                    if (room.persisted) {
-                        persistRoom(room);
-                        // Stepping back to My Games from a live game → it continues as async
-                        if (!room.isAsync && room.state.phase !== 'finished') convertToAsync(room, playerIdx, 'left');
-                        else send(room.players[1 - playerIdx], { type: 'opponent_presence', online: false });
-                    }
-                }
+                if (playerIdx !== -1) detachSeat(room, playerIdx);
             }
             send(ws, { type: 'game_left' });
             break;
@@ -1867,6 +1887,7 @@ async function handleMessage(ws, message) {
                     if (playerIdx !== -1) room.players[playerIdx] = null;
                     playerRooms.delete(ws);
                     rooms.delete(gameCode);
+                    nudgeMyGames(room);
                 }
 
                 // Push notify opponent if offline
@@ -2609,12 +2630,8 @@ async function handleMessage(ws, message) {
             // v130: Signed-in games never get destroyed by leaving — the game
             // continues in My Games (forfeit is the explicit way to end it).
             if (room.persisted && idx !== -1) {
-                room.players[idx] = null;
-                room.inactiveSince[idx] = Date.now();
                 playerRooms.delete(ws);
-                persistRoom(room);
-                if (room.state.phase !== 'finished' && !room.isAsync) convertToAsync(room, idx, 'left');
-                else send(room.players[1 - idx], { type: 'opponent_presence', online: false });
+                detachSeat(room, idx);
                 break;
             }
 

@@ -153,6 +153,38 @@ const CurlingPhysics = (() => {
         return 'Peel';
     }
 
+    // v131: "Split" — the stopwatch time curlers take at delivery, from the back
+    // line to the near hog line. Our delivery end is shorter than a real sheet,
+    // so the raw time is scaled to make a button draw read 3.80 s; the rest of
+    // the weight range then lines up with typical club splits.
+    // The split depends only on the thrown weight, so server and clients agree.
+    const SPLIT = {
+        startY: 1.0,            // where a delivered stone starts (hack + 1.0)
+        backLine: 1.83,         // near back line, 6 ft behind the near tee
+        scale: 1.697,
+        buttonTime: 3.80
+    };
+
+    // Stopwatch reading (s) when the stone reaches y; defaults to the hog line,
+    // which gives the final split.
+    function splitTime(weightPercent, y) {
+        const endY = y === undefined ? POSITIONS.nearHogLine : Math.min(y, POSITIONS.nearHogLine);
+        if (!(endY > SPLIT.backLine)) return 0;
+        const dt = 1 / 240;
+        const stone = { x: 0, y: SPLIT.startY, vx: 0, vy: weightToSpeed(weightPercent), omega: 0, angle: 0, active: true, moving: true };
+        // Time at which the stone crosses line, interpolated within the step
+        let t = 0;
+        const timeAt = (line) => {
+            while (stone.y < line && t < 30) {
+                simulate([stone], dt, 'none');
+                t += dt;
+            }
+            return t - (stone.y - line) / stone.vy;
+        };
+        const start = timeAt(SPLIT.backLine);
+        return Math.max(0, (timeAt(endY) - start) * SPLIT.scale);
+    }
+
     // Convert desired total rotations over travel distance to angular velocity
     // totalRotations: full revolutions from hog to house (~28m)
     // linearSpeed: delivery speed in m/s
@@ -444,11 +476,13 @@ const CurlingPhysics = (() => {
         CURL,
         COLLISION,
         SWEEPING,
+        SPLIT,
         POSITIONS,
         simulate,
         resolveCollision,
         weightToSpeed,
         weightLabel,
+        splitTime,
         rotationsToAngularVelocity,
         simulateTrajectory,
     };
