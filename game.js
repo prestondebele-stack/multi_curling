@@ -889,6 +889,14 @@
             container.id = 'game-toast-container';
             document.body.appendChild(container);
         }
+        // v133: Sit over the ice, never over the controls (on phones they are
+        // below the ice, so a bottom toast used to cover the sweep button)
+        const ice = canvas.getBoundingClientRect();
+        if (ice.width > 0) {
+            container.style.left = (ice.left + ice.width / 2) + 'px';
+            container.style.width = Math.min(440, ice.width - 24) + 'px';
+            container.style.bottom = (window.innerHeight - ice.bottom + 12) + 'px';
+        }
         const toast = document.createElement('div');
         toast.className = 'game-toast';
         toast.textContent = message;
