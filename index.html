@@ -83,6 +83,7 @@
                         <button class="ends-local-btn" data-ends="10">10</button>
                     </div>
                     <label id="split-setting"><span>Split timer</span><input type="checkbox" id="split-toggle" checked></label>
+                    <label id="line-bar-setting"><span>Throw timing bar</span><input type="checkbox" id="line-bar-toggle" checked></label>
                     <button class="turn-alerts-btn settings-alerts-btn" style="display:none;">&#128276; Turn on turn alerts</button>
                     <div id="app-version"></div>
                 </div>
@@ -146,6 +147,11 @@
                         <button id="sweep-none" class="sweep-btn active">None</button>
                         <button id="sweep-light" class="sweep-btn">Light</button>
                         <button id="sweep-hard" class="sweep-btn">Hard</button>
+                    </div>
+                    <!-- v135: covers the sweep row while the player times the release -->
+                    <div id="line-bar" aria-live="polite">
+                        <span id="line-bar-text"></span>
+                        <div id="line-bar-track"><i id="line-bar-zone"></i><i id="line-bar-marker"></i></div>
                     </div>
                 </div>
                 <div class="control-row action-row">
