@@ -148,7 +148,7 @@ const PUBLIC_DIR = __dirname; // game files are in same directory
 // downloaded (server source, .git/, local settings).
 const PUBLIC_FILES = new Set([
     '/index.html', '/style.css', '/game.js', '/network.js', '/physics.js',
-    '/physics-worker.js', '/bot.js', '/sw.js', '/manifest.json',
+    '/physics-worker.js', '/bot.js', '/bot-engine.js', '/sw.js', '/manifest.json',
     '/logo.png', '/olympic-rings.svg', '/ccc-final-png_orig.png',
     '/icon-192.png', '/icon-512.png', '/badge-72.png',
 ]);
