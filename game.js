@@ -801,11 +801,28 @@
     // from the stone's position, so it survives sync corrections and replays.
     const SplitWatch = (() => {
         const TIP_KEY = 'curling_split_tip_seen';
+        const OFF_KEY = 'curling_split_off';
         const el = document.getElementById('split-watch');
         const timeEl = document.getElementById('split-time');
         const noteEl = document.getElementById('split-note');
+        const toggle = document.getElementById('split-toggle');
         let weight = null;
         let running = false;
+
+        // On by default; the choice is remembered on this device. The clock keeps
+        // running while hidden, so switching it back on shows the current shot.
+        let enabled = true;
+        try { enabled = localStorage.getItem(OFF_KEY) !== '1'; } catch (_) { }
+        toggle.checked = enabled;
+        document.body.classList.toggle('split-off', !enabled);
+        toggle.addEventListener('change', () => {
+            enabled = toggle.checked;
+            document.body.classList.toggle('split-off', !enabled);
+            try {
+                if (enabled) localStorage.removeItem(OFF_KEY);
+                else localStorage.setItem(OFF_KEY, '1');
+            } catch (_) { }
+        });
 
         const isWeight = (w) => typeof w === 'number' && Number.isFinite(w);
 
@@ -843,7 +860,7 @@
                 if (!done) return;
                 running = false;
                 el.className = 'visible';
-                if (!gameState.isReplaying) showTipOnce();
+                if (enabled && !gameState.isReplaying) showTipOnce();
             },
             // Shot over: final time (the server's, when online) plus the note
             settle(w, officialSplit) {

@@ -3334,3 +3334,18 @@ input[type="range"]::-moz-range-thumb {
 @media (max-width: 768px) {
     #game-switcher { touch-action: pan-x; }
 }
+
+/* Split timer on/off (settings) */
+body.split-off #split-watch { display: none; }
+#split-setting {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 36px;
+    margin-top: 6px;
+    padding: 0 4px;
+    font-size: 13px;
+    color: #ccc;
+    cursor: pointer;
+}
+#split-toggle { width: 20px; height: 20px; accent-color: #43a047; cursor: pointer; }
