@@ -553,6 +553,9 @@ const CurlingNetwork = (() => {
             case 'my_games':
                 if (callbacks.onMyGames) callbacks.onMyGames(data);
                 break;
+            case 'my_games_changed': // v132: a game we're not looking at moved on
+                send({ type: 'get_my_games' });
+                break;
             case 'async_game_created':
                 if (callbacks.onAsyncGameCreated) callbacks.onAsyncGameCreated(data);
                 break;

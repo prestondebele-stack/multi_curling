@@ -67,6 +67,7 @@
 
         <div id="ui-overlay">
             <div id="settings-wrapper">
+                <button id="exit-game-btn" type="button">&#9664; <span id="exit-game-label">Menu</span></button>
                 <span id="settings-label">Choose Opponent Settings</span>
                 <button id="settings-toggle" title="Game Settings">&#9881;</button>
                 <div id="settings-dropdown">
@@ -90,6 +91,8 @@
                     <button class="turn-alerts-btn settings-alerts-btn" style="display:none;">&#128276; Turn on turn alerts</button>
                 </div>
             </div>
+            <!-- v132: one-tap jump to your other games -->
+            <div id="game-switcher" role="group" aria-label="Your other games"></div>
             <div id="scoreboard">
                 <div class="team-score" id="team-red-score">
                     <div class="team-dot red-dot"></div>
@@ -158,7 +161,6 @@
                     <button id="submit-shot-btn" title="Submit for Best Shot" style="display:none;">&#11088; Submit</button>
                     <button id="skip-replay-btn" title="Skip Replay" style="display:none;">&#9193; Skip</button>
                     <button id="sync-btn" title="Sync Game" style="display:none;">&#8635;</button>
-                    <button id="back-to-games-btn" title="Back to My Games" style="display:none;">&#9664; My Games</button>
                 </div>
                 <div id="chat-popup" style="display:none;">
                     <button class="chat-preset">Good shot!</button>

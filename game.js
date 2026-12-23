@@ -612,6 +612,7 @@
         gameState.hammer = snap.hammer || TEAMS.YELLOW;
         gameState.endScores = snap.endScores || [];
         if (snap.mode) gameState.isAsync = snap.mode === 'async';
+        if (typeof snap.persisted === 'boolean') gameState.persisted = snap.persisted;
         if (typeof snap.opponentOnline === 'boolean') gameState.opponentConnected = snap.opponentOnline;
 
         if (snap.lastThrowParams && snap.lastPreThrowStones) {
@@ -687,13 +688,80 @@
         return true;
     }
 
-    // Live vs My Games presentation (server decides the mode)
+    // v132: The exit button and game switcher live outside the controls panel,
+    // so they keep working while the controls are locked for the other player.
+    let myGamesList = [];
+
     function updateModeUI() {
-        const backBtn = document.getElementById('back-to-games-btn');
-        if (backBtn) {
-            const signedIn = !!localStorage.getItem('curling_token');
-            backBtn.style.display = gameState.onlineMode && (gameState.isAsync || signedIn) ? '' : 'none';
+        document.getElementById('exit-game-label').textContent =
+            !gameState.onlineMode ? 'Menu' : gameState.persisted ? 'My Games' : 'Leave';
+        document.getElementById('settings-label').style.display = gameState.onlineMode ? 'none' : '';
+        renderGameSwitcher();
+    }
+
+    function renderGameSwitcher() {
+        const bar = document.getElementById('game-switcher');
+        const others = !gameState.onlineMode || !gameState.persisted ? [] : myGamesList
+            .filter(g => !g.isWaiting && !g.isPendingInvite && g.gameCode !== gameState.roomCode)
+            .sort((a, b) => Number(b.isMyTurn) - Number(a.isMyTurn));
+        bar.innerHTML = '';
+        for (const g of others) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'switch-game-btn' + (g.isMyTurn ? ' my-turn' : '');
+            btn.textContent = (g.opponentName || 'Opponent') + (g.isMyTurn ? ' \u00B7 your turn' : '');
+            btn.addEventListener('click', () => {
+                btn.disabled = true;
+                if (!CurlingNetwork.sendResumeGame(g.gameCode)) {
+                    // Connection is down: the reconnect picks up the game we just chose
+                    ConnStatus.show('Reconnecting\u2026');
+                    CurlingNetwork.verifyConnection();
+                }
+            });
+            bar.appendChild(btn);
         }
+        bar.classList.toggle('visible', others.length > 0);
+    }
+
+    // Leave the game on screen. Works at any time: our turn, theirs, mid-throw,
+    // even with the connection down (nothing waits for a server reply).
+    function exitGame() {
+        if (!gameState.onlineMode) { showWelcome(); return; }
+        if (gameState.persisted) {
+            CurlingNetwork.sendLeaveCurrentGame();
+            returnToMyGames();
+            return;
+        }
+        // Guest games can't be resumed, so leaving ends them
+        if (gameState.phase !== 'gameover' &&
+            !confirm('Leave this game? Guest games can\u2019t be resumed. Sign in to keep games going and jump between them.')) return;
+        clearOnlineMode('exit-button');
+        resetGame();
+        updateModeUI();
+        showWelcome();
+    }
+
+    function returnToMyGames() {
+        CurlingNetwork.forgetGame();
+        SeatTaken.hide();
+        hideDisconnectOverlay();
+        gameState.onlineMode = false;
+        gameState.myTeam = null;
+        gameState.roomCode = null;
+        gameState.opponentInfo = null;
+        gameState.isAsync = false;
+        for (const id of ['online-team-badge', 'chat-btn', 'chat-popup', 'sync-btn', 'sweep-toggle-btn', 'end-summary-overlay', 'game-over-screen']) {
+            document.getElementById(id).style.display = 'none';
+        }
+        document.getElementById('sweep-toggle-btn').classList.remove('sweeping', 'opponent-sweeping');
+        document.getElementById('red-player-name').textContent = '';
+        document.getElementById('yellow-player-name').textContent = '';
+        VIEW.followStone = false;
+        resetGame();
+        updateModeUI();
+        showLobbyScreen();
+        showLobbyPanel('lobby-my-games-panel');
+        CurlingNetwork.sendGetMyGames();
     }
 
     // Small status pill: "Reconnecting…" / "Synced"
@@ -3284,13 +3352,8 @@
         }
     });
 
-    // v123: Back to My Games button (async games)
-    document.getElementById('back-to-games-btn').addEventListener('click', () => {
-        // The game keeps going on the server; we'll get a push when it's our turn
-        if (gameState.onlineMode) {
-            CurlingNetwork.sendLeaveCurrentGame();
-        }
-    });
+    // v132: Always available, whoever's turn it is
+    document.getElementById('exit-game-btn').addEventListener('click', exitGame);
 
     document.getElementById('aim-slider').addEventListener('input', (e) => {
         document.getElementById('aim-value').textContent = parseFloat(e.target.value).toFixed(1) + '°';
@@ -3612,8 +3675,8 @@
         document.getElementById('chat-btn').style.display = 'none';
         document.getElementById('chat-popup').style.display = 'none';
         document.getElementById('sync-btn').style.display = 'none';
-        document.getElementById('back-to-games-btn').style.display = 'none';
         gameState.isAsync = false;
+        updateModeUI();
         document.getElementById('sweep-toggle-btn').style.display = 'none';
         document.getElementById('sweep-toggle-btn').classList.remove('sweeping', 'opponent-sweeping');
         hideReplayButton();
@@ -4578,7 +4641,10 @@
         // return, sync, missed result, rejected throw) applies the server's
         // snapshot through applyServerSnapshot(). Nothing is guessed locally.
         // ============================================================
+        let enteredGameAt = 0;
+
         function enterOnlineGameUI() {
+            enteredGameAt = Date.now();
             hideDisconnectOverlay();
             dismissWelcome();
             hideLobbyScreen();
@@ -4591,6 +4657,7 @@
             document.getElementById('chat-btn').style.display = '';
             document.getElementById('sync-btn').style.display = '';
             updateModeUI();
+            if (localStorage.getItem('curling_token')) CurlingNetwork.sendGetMyGames();
         }
 
         CurlingNetwork.onGameStart(({ yourTeam, opponent, totalEnds, isAsync, roomCode, opponentOnline, gameState: snap }) => {
@@ -4624,6 +4691,7 @@
 
         // Opponent started a throw — server is simulating physics
         CurlingNetwork.onOpponentThrowStarted((data) => {
+            if (!gameState.onlineMode) return; // v132: we just left this game
             console.log('[OPP-THROW-STARTED] seq=' + data.seq);
 
             // Cancel any in-progress replay (restores real board first)
@@ -4730,6 +4798,7 @@
 
         // throw_result — server finished physics; final state for BOTH players
         CurlingNetwork.onThrowResult((data) => {
+            if (!gameState.onlineMode) return; // v132: we just left this game
             console.log('[THROW_RESULT] seq=' + data.seq + ' stones=' + (data.stones ? data.stones.length : 0) +
                 ' next=' + data.currentTeam + ' endComplete=' + data.endComplete + ' gameOver=' + data.gameOver);
             ConnStatus.ok();
@@ -4950,7 +5019,7 @@
             document.getElementById('online-team-badge').style.display = 'none';
             document.getElementById('chat-btn').style.display = 'none';
             document.getElementById('sync-btn').style.display = 'none';
-            document.getElementById('back-to-games-btn').style.display = 'none';
+            updateModeUI();
             if (wasOnline && localStorage.getItem('curling_token')) {
                 // Signed in → back to the lobby (game may be finished / not ours)
                 showLobbyScreen();
@@ -4958,11 +5027,7 @@
                 CurlingNetwork.sendGetMyGames();
                 if (reason === 'not_found') showLobbyToast('That game has ended.');
             } else {
-                const welcomeEl = document.getElementById('welcome-screen');
-                if (welcomeEl) {
-                    welcomeEl.style.display = '';
-                    welcomeEl.style.opacity = '1';
-                }
+                showWelcome();
             }
         });
 
@@ -4985,7 +5050,8 @@
             } else if (mode === 'live') {
                 gameState.opponentConnected = true;
                 updateScoreboardNames();
-                showGameToast('Both players are back — live game', 3000);
+                // Not news to the player who just jumped in
+                if (Date.now() - enteredGameAt > 5000) showGameToast('Both players are back — live game', 3000);
             }
         });
 
@@ -5146,7 +5212,9 @@
 
         // ---- ASYNC MULTIPLAYER (v123) ----
         CurlingNetwork.onMyGames(({ games }) => {
-            renderMyGames(games || []);
+            myGamesList = games || [];
+            renderMyGames(myGamesList);
+            renderGameSwitcher();
             // v127b: Badge counts my-turn games + pending invites
             const turnCount = (games || []).filter(g => g.isMyTurn && !g.isWaiting).length;
             const inviteCount = (games || []).filter(g => g.isPendingInvite).length;
@@ -5166,29 +5234,8 @@
         });
 
         CurlingNetwork.onGameLeft(() => {
-            // Returned to lobby from a game — reset UI without disconnecting WS
-            CurlingNetwork.forgetGame();
-            SeatTaken.hide();
-            gameState.onlineMode = false;
-            gameState.myTeam = null;
-            gameState.roomCode = null;
-            gameState.opponentInfo = null;
-            gameState.isAsync = false;
-            gameState._opponentThrowPending = false;
-            gameState._myThrowInFlight = false;
-            document.getElementById('online-team-badge').style.display = 'none';
-            document.getElementById('chat-btn').style.display = 'none';
-            document.getElementById('sync-btn').style.display = 'none';
-            document.getElementById('back-to-games-btn').style.display = 'none';
-            document.getElementById('sweep-toggle-btn').style.display = 'none';
-            hideReplayButton();
-            hideSubmitShotButton();
-            document.getElementById('red-player-name').textContent = '';
-            document.getElementById('yellow-player-name').textContent = '';
-            resetGame();
-            showLobbyScreen();
-            showLobbyPanel('lobby-my-games-panel');
-            CurlingNetwork.sendGetMyGames();
+            // v132: exitGame() already switched the screen; just refresh the list
+            if (!gameState.onlineMode) CurlingNetwork.sendGetMyGames();
         });
 
         CurlingNetwork.onGameForfeited(() => {
@@ -5452,6 +5499,7 @@
         document.getElementById('difficulty-selector').classList.remove('hidden');
         document.getElementById('user-info-bar').style.display = 'none';
         document.getElementById('auth-panel').style.display = 'none';
+        showWelcome();
     });
 
     document.getElementById('lobby-cancel-join').addEventListener('click', () => {
@@ -5483,8 +5531,7 @@
 
     document.getElementById('leave-btn').addEventListener('click', () => {
         document.getElementById('game-over-screen').style.display = 'none';
-        clearOnlineMode('leave-button');
-        resetGame();
+        exitGame();
     });
 
     // v111: Copy debug logs from game-over screen
@@ -5889,13 +5936,22 @@
     // --------------------------------------------------------
     // WELCOME SCREEN
     // --------------------------------------------------------
+    let welcomeHideTimer = null;
+
     function dismissWelcome() {
-        const ws = document.getElementById('welcome-screen');
-        if (ws) {
-            ws.style.opacity = '0';
-            ws.style.transition = 'opacity 0.25s';
-            setTimeout(() => ws.remove(), 250);
-        }
+        const el = document.getElementById('welcome-screen');
+        el.style.opacity = '0';
+        el.style.transition = 'opacity 0.25s';
+        clearTimeout(welcomeHideTimer);
+        welcomeHideTimer = setTimeout(() => { el.style.display = 'none'; }, 250);
+    }
+
+    // v132: The welcome screen can come back (Menu button)
+    function showWelcome() {
+        clearTimeout(welcomeHideTimer);
+        const el = document.getElementById('welcome-screen');
+        el.style.display = '';
+        el.style.opacity = '1';
     }
 
     document.getElementById('welcome-1p').addEventListener('click', () => {

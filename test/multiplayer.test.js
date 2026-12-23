@@ -376,6 +376,61 @@ test('evicted game reloads from the database with identical state', async () => 
     r2.close(); red.close(); yellow.close();
 });
 
+test('jumping straight between games keeps both games and tells the opponents', async () => {
+    const { red: me, yellow: ann, code: codeA } = await startMatch();
+    assert.equal(me.start.gameState.persisted, true);
+
+    // Step out of game A on MY turn: Ann is told, and I'm not pinged about it
+    me.send({ type: 'leave_current_game' });
+    await me.next('game_left');
+    await ann.next('game_mode_changed', m => m.mode === 'async');
+
+    // Start game B with Bob
+    const bob = await newUser('bob');
+    me.send({ type: 'join_queue' });
+    bob.send({ type: 'join_queue' });
+    const startB = await me.next('game_start');
+    await bob.next('game_start');
+    const codeB = startB.roomCode;
+    assert.notEqual(codeB, codeA);
+    const keepAlive = setInterval(() => { for (const c of [me, ann, bob]) c.send({ type: 'ping' }); }, 300);
+    if (startB.yourTeam === 'red') {
+        throwStone(me);
+        await me.next('throw_result');
+        await bob.next('throw_result');
+    }
+
+    // Jump B -> A without leaving first
+    me.send({ type: 'resume_game', code: codeA, authToken: me.token });
+    const inA = await me.next('reconnected');
+    assert.equal(inA.roomCode, codeA);
+    assert.equal(inA.gameState.currentTeam, 'red');
+    await bob.next('game_mode_changed', m => m.mode === 'async');
+    assert.equal(pushes.some(p => p.kind === 'turn' && p.gameCode === codeA), false, 'no push for a turn I walked away from');
+
+    // Bob plays in B while I'm in A: my list is refreshed, my board is not touched
+    me.drop('throw_result');
+    throwStone(bob);
+    await bob.next('throw_result');
+    await me.next('my_games_changed');
+    assert.equal(me.has('throw_result'), false);
+
+    // Both games are listed, and A still plays normally
+    me.send({ type: 'get_my_games' });
+    const list = await me.next('my_games');
+    assert.deepEqual(list.games.map(g => g.gameCode).sort(), [codeA, codeB].sort());
+    throwStone(me);
+    assert.equal((await me.next('throw_result')).redThrown, 1);
+
+    // ...and jump back to B on my turn there
+    me.send({ type: 'resume_game', code: codeB, authToken: me.token });
+    const inB = await me.next('reconnected');
+    assert.equal(inB.roomCode, codeB);
+    assert.equal(inB.gameState.currentTeam, startB.yourTeam);
+    clearInterval(keepAlive);
+    me.close(); ann.close(); bob.close();
+});
+
 test('old socket closing late does not mark the user offline', async () => {
     const { red, yellow } = await startMatch();
     const r2 = await reopen(red);
