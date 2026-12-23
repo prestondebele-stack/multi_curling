@@ -1100,8 +1100,151 @@
         // Worker is only used for local/bot mode replay.
     }
 
-    function deliverStone() {
-        const aimDeg = parseFloat(document.getElementById('aim-slider').value);
+    // --------------------------------------------------------
+    // LINE BAR (v135) — timing the release
+    // --------------------------------------------------------
+    // THROW starts a marker that runs out along a bar and back. Stop it in the
+    // green for a perfect line; outside it the stone goes slightly off line, to
+    // the side of the miss. Weight is never touched. The aim line swings with
+    // the marker, so what you see is where the stone will go.
+    // Medium and Hard against the computer, and Pass & Play. Not Easy or online.
+    const LineBar = (() => {
+        const OFF_KEY = 'curling_line_bar_off';
+        // half: half-width of the green (bar runs -1..1); pass: ms per crossing;
+        // miss: aim error at the end of the bar (0.22 deg = half a stone at the
+        // house, 0.55 deg = a stone and a quarter)
+        const FEEL = {
+            medium: { half: 0.16, pass: 1500, miss: 0.22 },
+            hard: { half: 0.09, pass: 1050, miss: 0.55 },
+        };
+        const bar = document.getElementById('line-bar');
+        const text = document.getElementById('line-bar-text');
+        const zone = document.getElementById('line-bar-zone');
+        const marker = document.getElementById('line-bar-marker');
+        const toggle = document.getElementById('line-bar-toggle');
+        const panel = document.getElementById('controls-panel');
+        let run = null;
+        let hideTimer = null;
+
+        let enabled = true;
+        try { enabled = localStorage.getItem(OFF_KEY) !== '1'; } catch (_) { }
+        toggle.checked = enabled;
+        toggle.addEventListener('change', () => {
+            enabled = toggle.checked;
+            try {
+                if (enabled) localStorage.removeItem(OFF_KEY);
+                else localStorage.setItem(OFF_KEY, '1');
+            } catch (_) { }
+        });
+
+        function feel() {
+            if (!enabled || gameState.onlineMode) return null;
+            return gameState.botMode ? FEEL[CurlingBot.getDifficulty()] || null : FEEL.medium;
+        }
+
+        // Out and back: -1 -> 1 -> -1
+        function positionAt(now) {
+            const t = (now - run.started) / run.feel.pass;
+            return t <= 1 ? -1 + 2 * t : 1 - 2 * (t - 1);
+        }
+
+        function missAt(pos) {
+            const past = Math.abs(pos) - run.half;
+            return past <= 0 ? 0 : Math.sign(pos) * run.feel.miss * past / (1 - run.half);
+        }
+
+        function start(weight, onThrow) {
+            const f = feel();
+            if (!f) return false;
+            if (run) return true;
+            // Big weight is harder to throw on line
+            const half = f.half * (1 - 0.35 * Math.max(0, Math.min(1, (weight - 45) / 55)));
+            const g = gameState;
+            const thrown = getTotalStonesThrown();
+            run = {
+                feel: f, half, onThrow, offset: 0, started: performance.now(),
+                valid: () => gameState === g && g.phase === 'aiming' && !g.onlineMode && getTotalStonesThrown() === thrown,
+            };
+            clearTimeout(hideTimer);
+            zone.style.left = (50 - half * 50) + '%';
+            zone.style.width = (half * 100) + '%';
+            marker.style.left = '0%';
+            bar.className = 'show';
+            text.textContent = 'Tap in the green';
+            panel.classList.add('timing');
+            requestAnimationFrame(tick);
+            return true;
+        }
+
+        function tick(now) {
+            if (!run) return;
+            if (!run.valid()) return cancel();
+            if (now - run.started >= 2 * run.feel.pass) return release(null);
+            const pos = positionAt(Math.max(now, run.started));
+            marker.style.left = ((pos + 1) * 50) + '%';
+            run.offset = missAt(pos);
+            requestAnimationFrame(tick);
+        }
+
+        // pos null = never tapped: a moderate miss to either side
+        function release(pos) {
+            const { onThrow } = run;
+            const late = pos === null;
+            const at = late ? (Math.random() < 0.5 ? -0.65 : 0.65) : pos;
+            const miss = missAt(at);
+            marker.style.left = ((at + 1) * 50) + '%';
+            const side = miss < 0 ? 'left' : 'right';
+            const far = Math.abs(miss) > run.feel.miss * 0.5;
+            text.textContent = miss === 0 ? 'On the broom!'
+                : (late ? 'Too late: ' : '') + (far ? 'Off to the ' : 'A bit ') + side;
+            bar.className = 'show ' + (miss === 0 ? 'good' : 'off');
+            run = null;
+            panel.classList.remove('timing');
+            hideTimer = setTimeout(() => { bar.className = ''; }, 1500);
+            onThrow(miss);
+        }
+
+        function cancel() {
+            run = null;
+            panel.classList.remove('timing');
+            bar.className = '';
+        }
+
+        // The second tap counts anywhere on the screen, the moment the finger
+        // lands. The exit button and settings still work, and call the throw off.
+        document.addEventListener('pointerdown', (e) => {
+            if (!run) return;
+            if (e.target.closest && e.target.closest('#settings-wrapper')) return cancel();
+            if (!run.valid()) return cancel();
+            e.preventDefault();
+            e.stopPropagation();
+            release(positionAt(Math.min(performance.now(), run.started + 2 * run.feel.pass)));
+        }, true);
+        document.addEventListener('keydown', (e) => {
+            if (!run || (e.code !== 'Space' && e.code !== 'Enter')) return;
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            if (!e.repeat && run.valid()) release(positionAt(Math.min(performance.now(), run.started + 2 * run.feel.pass)));
+        }, true);
+        document.addEventListener('visibilitychange', () => { if (document.hidden && run) cancel(); });
+
+        return {
+            start,
+            offset: () => run ? run.offset : 0,
+            state: () => !run ? null : run.offset === 0 ? 'good' : 'off',
+        };
+    })();
+
+    // The player's throw: through the line bar when it's in play
+    function throwStone() {
+        if (isBotTurn()) return deliverStone();
+        const weight = parseFloat(document.getElementById('weight-slider').value);
+        if (!LineBar.start(weight, (miss) => deliverStone(miss))) deliverStone();
+    }
+
+    // lineMiss: degrees off the chosen aim, from the line bar
+    function deliverStone(lineMiss = 0) {
+        const aimDeg = parseFloat(document.getElementById('aim-slider').value) + lineMiss;
         const weightPct = parseFloat(document.getElementById('weight-slider').value);
         const spinAmount = parseFloat(document.getElementById('spin-amount-slider').value);
         const spinDir = document.getElementById('spin-cw').classList.contains('active') ? 1 : -1;
@@ -2260,23 +2403,23 @@
     function drawAimLine() {
         if (gameState.phase !== 'aiming') return;
 
-        const aimDeg = parseFloat(document.getElementById('aim-slider').value);
+        // v135: the line swings while the player times the release
+        const aimDeg = parseFloat(document.getElementById('aim-slider').value) + LineBar.offset();
+        const timing = LineBar.state();
         const aimRad = aimDeg * Math.PI / 180;
         const startX = 0;
         const startY = P.hack + 1.0;
 
-        // v121: Hard bot mode hides aim line entirely; easy shows line + trajectory
-        const isHardBot = gameState.botMode && CurlingBot.getDifficulty() === 'hard';
         const isEasyBot = gameState.botMode && CurlingBot.getDifficulty() === 'easy';
 
-        if (!isHardBot) {
-            // Straight dashed aim line (visible on easy, medium, and online)
+        {
+            // Straight dashed aim line (every mode; Easy adds the trajectory)
             const lineLen = 45;
             const endX = startX + lineLen * Math.sin(aimRad);
             const endY = startY + lineLen * Math.cos(aimRad);
 
-            ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)';
-            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = timing === 'good' ? '#2e7d32' : timing === 'off' ? '#d84315' : 'rgba(0, 0, 0, 0.55)';
+            ctx.lineWidth = timing ? 2.5 : 1.5;
             ctx.setLineDash([8, 6]);
             ctx.beginPath();
             ctx.moveTo(toCanvasX(startX), toCanvasY(startY));
@@ -3350,7 +3493,7 @@
                 return;
             }
 
-            deliverStone();
+            throwStone();
         }
     });
 
@@ -3447,8 +3590,8 @@
         }
 
         if (e.code === 'Enter' && gameState.phase === 'aiming') {
-            if (isOnlineOpponentTurn()) return;
-            deliverStone();
+            if (e.repeat || isOnlineOpponentTurn() || isBotTurn()) return;
+            throwStone();
         }
 
         // Arrow keys for fine aim adjustment

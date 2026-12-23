@@ -3278,7 +3278,8 @@ input[type="range"]::-moz-range-thumb {
 
 /* Split timer on/off (settings) */
 body.split-off #split-watch { display: none; }
-#split-setting {
+#split-setting,
+#line-bar-setting {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -3289,7 +3290,8 @@ body.split-off #split-watch { display: none; }
     color: #ccc;
     cursor: pointer;
 }
-#split-toggle { width: 20px; height: 20px; accent-color: #43a047; cursor: pointer; }
+#split-toggle,
+#line-bar-toggle { width: 20px; height: 20px; accent-color: #43a047; cursor: pointer; }
 
 #app-version {
     padding: 8px 4px 2px;
@@ -3297,3 +3299,42 @@ body.split-off #split-watch { display: none; }
     font-size: 11px;
     color: #99a;
 }
+
+/* ================================================
+   v135: Line bar — time the release
+   ================================================ */
+#sweep-control { position: relative; }
+#line-bar {
+    display: none;
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    flex-direction: column;
+    justify-content: center;
+    gap: 5px;
+    background: #141a30;
+}
+#line-bar.show { display: flex; }
+#line-bar-text { text-align: center; font-size: 14px; font-weight: 700; color: #fff; }
+#line-bar.good #line-bar-text { color: #81c784; }
+#line-bar.off #line-bar-text { color: #ffab91; }
+#line-bar-track {
+    position: relative;
+    height: 22px;
+    border-radius: 11px;
+    background: linear-gradient(90deg, #b5432a, #6b3a32 50%, #b5432a);
+}
+#line-bar-zone { position: absolute; top: 0; bottom: 0; background: #43a047; }
+#line-bar-marker {
+    position: absolute;
+    top: -4px;
+    bottom: -4px;
+    width: 6px;
+    margin-left: -3px;
+    border-radius: 3px;
+    background: #fff;
+    box-shadow: 0 0 6px rgba(0, 0, 0, 0.7);
+}
+/* A tap meant for the bar must not move a slider */
+#controls-panel.timing { touch-action: none; }
+#controls-panel.timing input[type="range"] { pointer-events: none; }
