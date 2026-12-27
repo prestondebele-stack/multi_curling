@@ -2668,6 +2668,17 @@ async function handleMessage(ws, message) {
             break;
         }
 
+        // v139: Who sent this link? Asked before the friend has an account.
+        case 'get_invite': {
+            const code = String(data.code || '').toUpperCase();
+            if (!db.isAvailable()) break;
+            const game = await auth.loadGameState(code);
+            // Only an open invite tells a name
+            const host = game && game.phase === 'waiting' ? await auth.getProfile(game.red_user_id) : null;
+            send(ws, { type: 'invite_info', code, found: !!game, from: host ? host.username : null });
+            break;
+        }
+
         case 'get_messages':
         case 'read_messages': {
             const session = playerSessions.get(ws);

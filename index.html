@@ -51,7 +51,7 @@
                         <span class="welcome-btn-desc">Send a link</span>
                     </button>
                     <button id="welcome-1p" class="welcome-btn">
-                        <span class="welcome-btn-icon">🤖</span>
+                        <span class="welcome-btn-icon">🐧</span>
                         <span class="welcome-btn-label">Play the computer</span>
                         <span class="welcome-btn-desc" id="welcome-1p-desc"></span>
                     </button>
@@ -64,18 +64,14 @@
                 <button class="lobby-btn secondary turn-alerts-btn" style="display:none;">&#128276; Turn on turn alerts</button>
                 <div id="home-waiting" class="home-games"></div>
                 <button id="home-log-in" type="button">Already have an account? <strong>Log in</strong></button>
-                <details id="home-more">
-                    <summary>More<span id="home-more-badge" class="badge" style="display:none;"></span></summary>
-                    <div id="home-more-items">
-                        <button id="lobby-queue">Quick match</button>
-                        <button id="lobby-join">Enter a game code</button>
-                        <button id="lobby-friends">Friends</button>
-                        <button id="lobby-leaderboard">Leaderboard</button>
-                        <button id="lobby-history">Match history</button>
-                        <button id="lobby-best-shots">Best shots</button>
-                        <button id="auth-logout">Log out</button>
-                    </div>
-                </details>
+                <div id="home-more-items">
+                    <button id="lobby-queue">Quick match <small>Play anyone online</small></button>
+                    <button id="lobby-friends">Friends</button>
+                    <button id="lobby-leaderboard">Leaderboard</button>
+                    <button id="lobby-history">Match history</button>
+                    <button id="lobby-best-shots">Best shots</button>
+                </div>
+                <button id="auth-logout" type="button">Log out</button>
                 <a id="feedback-link" href="https://docs.google.com/forms/d/e/1FAIpQLSf7kM-JpK2Ib96Meje2M80oekRaQZzzRYp8T291vuurWQfCmA/viewform?usp=header" target="_blank" rel="noopener noreferrer">💬 Suggest a Feature</a>
             </div>
         </div>
@@ -205,7 +201,7 @@
             </div>
         </div>
         <div id="bot-thinking" style="display:none;">
-            <span class="thinking-text">Bot is thinking<span class="dots">...</span></span>
+            <span class="thinking-text">Computer is thinking<span class="dots">...</span></span>
         </div>
         <div id="game-over-screen" style="display:none;">
             <div id="matchup-info" style="display:none;"></div>
@@ -228,8 +224,8 @@
                 <!-- Auth panel -->
                 <div id="auth-panel" style="display:none;">
                     <div id="join-invite-banner" style="display:none;">
-                        🎯 You've been invited to a curling game!<br>
-                        <small>Pick a username and password and you're in. The game is saved to your account.</small>
+                        <span id="join-invite-title"></span><br>
+                        <small id="join-invite-text"></small>
                     </div>
                     <div id="auth-tabs">
                         <button id="auth-login-tab" class="auth-tab active">Log in</button>
@@ -349,13 +345,6 @@
                     <p class="lobby-status">Opening your game...</p>
                     <button id="lobby-cancel-opening" class="lobby-btn secondary">Back</button>
                 </div>
-                <div id="lobby-join-panel" style="display:none;">
-                    <h3>Enter a game code</h3>
-                    <input type="text" id="room-code-input" maxlength="4" placeholder="ABCD" autocomplete="off">
-                    <button id="lobby-join-submit" class="lobby-btn">Join</button>
-                    <p id="join-error" class="lobby-error" style="display:none;"></p>
-                    <button id="lobby-cancel-join" class="lobby-btn secondary">Back</button>
-                </div>
                 <div id="lobby-queue-panel" style="display:none;">
                     <div class="lobby-spinner"></div>
                     <p class="lobby-status">Searching for opponent...</p>
@@ -421,6 +410,7 @@
                         <button class="ends-btn" data-ends="10">10</button>
                     </div>
                     <button id="invite-link-btn" class="lobby-btn">Send an invite link</button>
+                    <p id="invite-link-hint">Your friend doesn't need an account yet. The link helps them sign up, then opens your game.</p>
                     <div id="invite-link-result" style="display:none;">
                         <p id="invite-link-msg" role="status"></p>
                         <input type="text" id="invite-link-text" readonly aria-label="Invite link">

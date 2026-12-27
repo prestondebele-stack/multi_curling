@@ -1585,7 +1585,7 @@
             if (gameState.onlineMode) {
                 teamName = (scoringTeam === gameState.myTeam) ? 'You scored' : 'Opponent scored';
             } else if (gameState.botMode) {
-                teamName = (scoringTeam === TEAMS.RED) ? 'You scored' : 'Bot scored';
+                teamName = (scoringTeam === TEAMS.RED) ? 'You scored' : 'Computer scored';
             } else {
                 teamName = scoringTeam.charAt(0).toUpperCase() + scoringTeam.slice(1) + ' scored';
             }
@@ -1598,7 +1598,7 @@
         if (gameState.onlineMode) {
             hammerName = (hammerTeam === gameState.myTeam) ? 'You have' : 'Opponent has';
         } else if (gameState.botMode) {
-            hammerName = (hammerTeam === TEAMS.RED) ? 'You have' : 'Bot has';
+            hammerName = (hammerTeam === TEAMS.RED) ? 'You have' : 'Computer has';
         } else {
             hammerName = hammerTeam.charAt(0).toUpperCase() + hammerTeam.slice(1) + ' has';
         }
@@ -1650,7 +1650,7 @@
             if (gameState.onlineMode) {
                 winner = gameState.myTeam === TEAMS.YELLOW ? 'You Win!' : 'You Lose!';
             } else {
-                winner = gameState.botMode ? 'Bot Wins!' : 'Yellow Wins!';
+                winner = gameState.botMode ? 'Computer Wins!' : 'Yellow Wins!';
             }
         } else {
             winner = "It's a Tie!";
@@ -1813,7 +1813,7 @@
         if (gameState.onlineMode) {
             teamLabel.textContent = isMyTurn() ? "Your Turn" : "Opponent's Turn";
         } else if (gameState.botMode) {
-            teamLabel.textContent = gameState.currentTeam === TEAMS.RED ? "Your Turn" : "Bot's Turn";
+            teamLabel.textContent = gameState.currentTeam === TEAMS.RED ? "Your Turn" : "Computer's Turn";
         } else {
             teamLabel.textContent = gameState.currentTeam === TEAMS.RED ? "Red's Turn" : "Yellow's Turn";
         }
@@ -4039,7 +4039,7 @@
 
     // One panel at a time, over the home screen
     function showLobbyPanel(panelId) {
-        const panels = ['lobby-opening-panel', 'lobby-join-panel', 'lobby-queue-panel', 'lobby-starting-panel', 'auth-panel', 'lobby-friends-panel', 'lobby-leaderboard-panel', 'lobby-history-panel', 'lobby-best-shots-panel', 'play-friend-panel'];
+        const panels = ['lobby-opening-panel', 'lobby-queue-panel', 'lobby-starting-panel', 'auth-panel', 'lobby-friends-panel', 'lobby-leaderboard-panel', 'lobby-history-panel', 'lobby-best-shots-panel', 'play-friend-panel'];
         panels.forEach(id => {
             document.getElementById(id).style.display = id === panelId ? 'flex' : 'none';
         });
@@ -4512,7 +4512,10 @@
     function whenSignedIn(fn) {
         if (isSignedIn() && signedInNow && CurlingNetwork.isConnected()) { fn(); return; }
         afterSignIn = fn;
-        if (!isSignedIn()) showAuthPanel();
+        if (!isSignedIn()) {
+            if (!_pendingJoinCode) document.getElementById('join-invite-banner').style.display = 'none';
+            showAuthPanel();
+        }
         goOnline().catch((err) => {
             console.error('[CONNECT] Failed to connect to server:', err);
             showLobbyToast('No connection. Check your internet and try again.');
@@ -4538,7 +4541,16 @@
         _pendingResumeCode = isInvite ? null : code;
         if (isSignedIn()) showLobbyPanel('lobby-opening-panel');
         whenSignedIn(openPendingGame);
-        document.getElementById('join-invite-banner').style.display = isInvite && !isSignedIn() ? 'block' : 'none';
+        document.getElementById('join-invite-banner').style.display = 'none';
+        if (isInvite && !isSignedIn()) showInviteGreeting();
+    }
+
+    // Someone opened a friend's link signed out: say who invited them and what to do
+    function showInviteGreeting(from) {
+        document.getElementById('join-invite-title').textContent = '\u{1F94C} ' + (from || 'A friend') + ' wants to play you at curling!';
+        document.getElementById('join-invite-text').textContent = "Pick a username and password and you're in the game. It's free.";
+        document.getElementById('join-invite-banner').style.display = 'block';
+        if (!from) goOnline().then(() => CurlingNetwork.sendGetInvite(_pendingJoinCode)).catch(() => { /* whenSignedIn says so */ });
     }
 
     // The codes stay pending until the server answers, so a connection that
@@ -4668,9 +4680,6 @@
     }
 
     function updateFriendsBadge(count) {
-        const more = document.getElementById('home-more-badge');
-        more.textContent = count;
-        more.style.display = count > 0 ? '' : 'none';
         const btn = document.getElementById('lobby-friends');
         let badge = btn.querySelector('.friend-notification-badge');
         if (count > 0) {
@@ -5226,18 +5235,21 @@
             // Game will start via onGameStart
         });
 
+        CurlingNetwork.onInviteInfo(({ code, found, from }) => {
+            if (code !== _pendingJoinCode || isSignedIn()) return;
+            if (found) { if (from) showInviteGreeting(from); return; }
+            // Don't make them sign up only to find out the game is gone
+            clearPendingGame();
+            afterSignIn = showWelcome;
+            document.getElementById('join-invite-title').textContent = 'That game is no longer open';
+            document.getElementById('join-invite-text').textContent = 'Ask your friend for a new link, or sign up and invite them.';
+        });
+
         CurlingNetwork.onRoomError(({ error, code }) => {
             clearPendingGame();
-            const joinError = document.getElementById('join-error');
-            if (error === 'Room not found') {
-                joinError.textContent = 'This game room no longer exists. Ask your friend for a new link.';
-            } else if (error === 'Room is full') {
-                joinError.textContent = 'This game already has two players.';
-            } else {
-                joinError.textContent = error;
-            }
-            joinError.style.display = 'block';
-            showLobbyPanel('lobby-join-panel');
+            showWelcome();
+            showLobbyToast(error === 'Room not found' ? 'That game is no longer open. Ask your friend for a new link.'
+                : error === 'Room is full' ? 'That game already has two players.' : error, 7000);
         });
 
         CurlingNetwork.onQueueWaiting(() => {
@@ -5598,7 +5610,7 @@
             const errEl = document.getElementById('auth-error');
             errEl.textContent = message;
             errEl.style.display = 'block';
-            if (_pendingJoinCode) document.getElementById('join-invite-banner').style.display = 'block';
+            if (_pendingJoinCode) showInviteGreeting();
         });
 
         CurlingNetwork.onProfileData(({ profile }) => {
@@ -5690,30 +5702,6 @@
     // Lobby button handlers
     const homeButton = (id, open) => document.getElementById(id).addEventListener('click', () => whenSignedIn(open));
 
-    homeButton('lobby-join', () => {
-        showLobbyPanel('lobby-join-panel');
-        document.getElementById('join-error').style.display = 'none';
-        document.getElementById('room-code-input').value = '';
-        document.getElementById('room-code-input').focus();
-    });
-
-    document.getElementById('lobby-join-submit').addEventListener('click', () => {
-        const code = document.getElementById('room-code-input').value.trim();
-        if (code.length !== 4) {
-            document.getElementById('join-error').textContent = 'Code must be 4 characters';
-            document.getElementById('join-error').style.display = 'block';
-            return;
-        }
-        document.getElementById('join-error').style.display = 'none';
-        CurlingNetwork.joinRoom(code);
-    });
-
-    document.getElementById('room-code-input').addEventListener('keydown', (e) => {
-        if (e.code === 'Enter') {
-            document.getElementById('lobby-join-submit').click();
-        }
-    });
-
     homeButton('lobby-queue', () => {
         showLobbyPanel('lobby-queue-panel');
         CurlingNetwork.joinQueue();
@@ -5729,10 +5717,6 @@
     document.getElementById('lobby-cancel-opening').addEventListener('click', () => {
         clearPendingGame();
         CurlingNetwork.forgetGame();
-        showWelcome();
-    });
-
-    document.getElementById('lobby-cancel-join').addEventListener('click', () => {
         showWelcome();
     });
 

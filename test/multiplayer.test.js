@@ -671,3 +671,19 @@ test('messages: kept with the game, unread until opened, and private to its play
     stranger.send({ type: 'read_messages', code });
     red.close(); back.close(); stranger.close();
 });
+
+test('invite link: says who sent it before signing up, and when the game is gone', async () => {
+    const host = await newUser('host');
+    host.send({ type: 'create_async_game', totalEnds: 4 });
+    const { code } = await host.next('async_game_created');
+    const friend = new Client('friend'); // no account yet
+    await friend.open();
+    friend.send({ type: 'get_invite', code });
+    const info = await friend.next('invite_info');
+    assert.deepEqual([info.found, info.from], [true, host.username]);
+    host.send({ type: 'cancel_game', code });
+    await host.next('game_cancelled');
+    friend.send({ type: 'get_invite', code });
+    assert.equal((await friend.next('invite_info')).found, false);
+    host.close(); friend.close();
+});

@@ -1150,33 +1150,6 @@ input[type="range"]::-moz-range-thumb {
     user-select: all;
 }
 
-#room-code-input {
-    width: 180px;
-    font-size: 32px;
-    font-weight: 700;
-    font-family: 'Courier New', Courier, monospace;
-    text-align: center;
-    letter-spacing: 8px;
-    text-transform: uppercase;
-    color: #fff;
-    background: rgba(42, 74, 122, 0.3);
-    border: 2px solid #5c9ae6;
-    border-radius: 8px;
-    padding: 12px 16px;
-    margin: 12px 0;
-    outline: none;
-}
-
-#room-code-input::placeholder {
-    color: #555;
-    letter-spacing: 8px;
-}
-
-#room-code-input:focus {
-    border-color: #90caf9;
-    box-shadow: 0 0 12px rgba(92, 154, 230, 0.3);
-}
-
 .lobby-error {
     color: #e53935;
     font-size: 13px;
@@ -1214,7 +1187,6 @@ input[type="range"]::-moz-range-thumb {
 
 #lobby-ends-panel,
 #lobby-create-panel,
-#lobby-join-panel,
 #lobby-queue-panel,
 #lobby-starting-panel,
 #lobby-opening-panel,
@@ -3197,20 +3169,6 @@ body.online-game #sweep-control { display: none; }
 }
 #home-log-in strong { color: #90caf9; }
 
-#home-more { margin-top: 8px; }
-#home-more summary {
-    display: inline-flex;
-    align-items: center;
-    min-height: 44px;
-    padding: 0 16px;
-    font-size: 14px;
-    color: #aab;
-    cursor: pointer;
-    list-style: none;
-}
-#home-more summary::-webkit-details-marker { display: none; }
-#home-more summary::after { content: '\25BE'; margin-left: 6px; }
-#home-more[open] summary::after { content: '\25B4'; }
 #home-more-items { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 #home-more-items button {
     min-height: 44px;
@@ -3222,7 +3180,22 @@ body.online-game #sweep-control { display: none; }
     border-radius: 8px;
     cursor: pointer;
 }
+#home-more-items { margin-top: 12px; }
+#home-more-items button { position: relative; }
+#lobby-queue { grid-column: 1 / -1; }
+#lobby-queue small { margin-left: 6px; color: #889; }
+#auth-logout {
+    min-height: 44px;
+    padding: 0 16px;
+    font-size: 13px;
+    color: #99a;
+    background: none;
+    border: none;
+    cursor: pointer;
+}
 #feedback-link { margin-top: 10px; }
+#invite-link-hint { margin: 0; font-size: 13px; color: #aab; text-align: center; }
+#shot-info #current-team-label { margin-right: 8px; }
 
 /* Play a friend */
 #friend-ends-selector { display: flex; align-items: center; gap: 8px; color: #bbb; font-size: 14px; }

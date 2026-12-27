@@ -183,6 +183,7 @@ const CurlingNetwork = (() => {
         // Chat
         onChatMessage: null,
         onMessages: null,
+        onInviteInfo: null,
         // v130
         onState: null,
         onSeatTaken: null,
@@ -366,6 +367,9 @@ const CurlingNetwork = (() => {
 
             case 'chat_message':
                 if (callbacks.onChatMessage) callbacks.onChatMessage(data);
+                break;
+            case 'invite_info':
+                if (callbacks.onInviteInfo) callbacks.onInviteInfo(data);
                 break;
             case 'messages':
                 if (callbacks.onMessages) callbacks.onMessages(data);
@@ -888,6 +892,7 @@ const CurlingNetwork = (() => {
         sendRematch() { send({ type: 'rematch' }); },
         sendLeave() { send({ type: 'leave' }); },
         sendChatMessage(text) { return send({ type: 'chat_message', text }); },
+        sendGetInvite(code) { send({ type: 'get_invite', code }); },
         sendGetMessages(code) { send({ type: 'get_messages', code }); },
         sendReadMessages(code) { return send({ type: 'read_messages', code }); },
 
@@ -1020,6 +1025,7 @@ const CurlingNetwork = (() => {
         onConnectionVerified(cb) { callbacks.onConnectionVerified = cb; },
         // Chat
         onChatMessage(cb) { callbacks.onChatMessage = cb; },
+        onInviteInfo(cb) { callbacks.onInviteInfo = cb; },
         onMessages(cb) { callbacks.onMessages = cb; },
         // v130
         onState(cb) { callbacks.onState = cb; },
