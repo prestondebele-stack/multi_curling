@@ -59,12 +59,12 @@ const CurlingPhysics = (() => {
     };
 
     // Curl model
-    // Targets from club ice: a draw curls about 5 ft and finishes at a gentle
+    // Targets from club ice: a draw curls about 6 ft and finishes at a gentle
     // angle; a takeout curls about 1 ft. More turns curl slightly less.
     // Sideways pull = friction x a share that peaks at a slow glide and fades
     // again as the stone stops, so stones never hook at the end.
     const CURL = {
-        strength: 0.262,        // peak share is half of this
+        strength: 0.314,        // peak share is half of this
         peakSpeed: 0.6,         // m/s, where the pull is strongest
         fullSpin: 0.3,          // rad/s: slower spin than this loses its curl
         spinFade: 0.36,         // how much extra turns straighten the path
@@ -109,7 +109,7 @@ const CurlingPhysics = (() => {
     // How fast stones are played back, for the game and the server alike.
     // 1 = real time (a draw takes about 28 s). The physics and the split times
     // stay true to life; only the waiting is shorter.
-    const PLAY_SPEED = 2;
+    const PLAY_SPEED = 2.5;
 
     // Delivery speed mapping (weight slider 0-100 -> m/s)
     // Guard: ~2.0 m/s, Draw: ~2.7 m/s, Takeout: ~3.5 m/s, Peel: ~3.8 m/s

@@ -1,5 +1,5 @@
 // Service Worker for Online Curling PWA
-const CACHE_NAME = 'curling-v137';
+const CACHE_NAME = 'curling-v138';
 const ASSETS = [
     './',
     './index.html',
@@ -133,7 +133,7 @@ self.addEventListener('push', (event) => {
             requireInteraction: false,
             vibrate: [200, 100, 200],
             timestamp: Date.now(),
-            data: { gameCode },
+            data: { gameCode, kind: data.kind },
             actions: gameCode ? [{ action: 'play', title: 'Play now' }] : [],
         });
     })());
@@ -144,7 +144,8 @@ self.addEventListener('push', (event) => {
 self.addEventListener('notificationclick', (event) => {
     event.notification.close();
     const gameCode = event.notification.data?.gameCode || '';
-    const targetUrl = gameCode ? `./?game=${gameCode}` : './';
+    const kind = event.notification.data?.kind; // an invite is joined, a game is resumed
+    const targetUrl = gameCode ? `./?${kind === 'invite' ? 'join' : 'game'}=${gameCode}` : './';
 
     event.waitUntil((async () => {
         if (self.navigator && 'clearAppBadge' in self.navigator) {
@@ -154,7 +155,7 @@ self.addEventListener('notificationclick', (event) => {
         const client = clients.find((c) => 'focus' in c);
         if (client) {
             await client.focus();
-            if (gameCode) client.postMessage({ type: 'open_game', gameCode });
+            if (gameCode) client.postMessage({ type: 'open_game', gameCode, kind });
             return;
         }
         await self.clients.openWindow(targetUrl);

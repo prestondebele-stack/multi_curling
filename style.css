@@ -60,11 +60,10 @@ body {
     left: 0;
     width: 100%;
     height: 100%;
-    background: rgba(10, 10, 25, 0.95);
+    background: #0c0c1c;
     z-index: 1000;
     display: flex;
-    align-items: center;
-    justify-content: center;
+    overflow-y: auto;
     animation: welcomeFadeIn 0.4s ease-out;
 }
 
@@ -75,7 +74,9 @@ body {
 
 #welcome-content {
     text-align: center;
-    max-width: 360px;
+    width: 100%;
+    max-width: 400px;
+    margin: auto; /* centred, and still scrolls from the top when it is tall */
     padding: 20px;
 }
 
@@ -1064,10 +1065,9 @@ input[type="range"]::-moz-range-thumb {
     left: 0;
     width: 100%;
     height: 100%;
-    background: rgba(0, 0, 0, 0.9);
+    background: #0c0c1c;
     display: flex;
-    align-items: center;
-    justify-content: center;
+    overflow-y: auto;
     z-index: 1000;
     padding: 20px;
 }
@@ -1076,10 +1076,11 @@ input[type="range"]::-moz-range-thumb {
     text-align: center;
     max-width: 360px;
     width: 100%;
+    margin: auto;
 }
 
 #lobby-logo {
-    height: 110px;
+    height: 80px;
     width: auto;
     display: block;
     margin: 0 auto 12px;
@@ -1101,12 +1102,6 @@ input[type="range"]::-moz-range-thumb {
     color: #bbb;
     font-size: 14px;
     margin-bottom: 12px;
-}
-
-#lobby-menu {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
 }
 
 .lobby-btn {
@@ -1222,9 +1217,8 @@ input[type="range"]::-moz-range-thumb {
 #lobby-join-panel,
 #lobby-queue-panel,
 #lobby-starting-panel,
-#lobby-my-games-panel,
-#create-async-panel,
-#join-async-panel {
+#lobby-opening-panel,
+#play-friend-panel {
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1717,87 +1711,6 @@ input[type="range"]::-moz-range-thumb {
 }
 
 /* ================================================
-   QUICK GUIDE OVERLAY (v116)
-   ================================================ */
-#quick-guide-overlay {
-    position: fixed;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    background: rgba(0, 0, 0, 0.85);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 970;
-}
-
-.quick-guide-content {
-    text-align: center;
-    background: rgba(20, 20, 45, 0.95);
-    border: 2px solid #5c9ae6;
-    border-radius: 14px;
-    padding: 28px 32px;
-    max-width: 320px;
-    width: 90%;
-    animation: quickGuideFadeIn 0.4s ease-out;
-}
-
-@keyframes quickGuideFadeIn {
-    from { opacity: 0; transform: scale(0.9); }
-    to { opacity: 1; transform: scale(1); }
-}
-
-.quick-guide-content h2 {
-    color: #fff;
-    font-size: 20px;
-    margin: 0 0 20px 0;
-}
-
-.guide-items {
-    text-align: left;
-    margin-bottom: 20px;
-}
-
-.guide-item {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-    margin-bottom: 16px;
-}
-
-.guide-item:last-child {
-    margin-bottom: 0;
-}
-
-.guide-icon {
-    font-size: 24px;
-    flex-shrink: 0;
-    width: 32px;
-    text-align: center;
-}
-
-.guide-item strong {
-    color: #fff;
-    font-size: 15px;
-    display: block;
-    margin-bottom: 2px;
-}
-
-.guide-item p {
-    color: #aaa;
-    font-size: 12px;
-    margin: 0;
-    line-height: 1.4;
-}
-
-#quick-guide-dismiss {
-    margin-top: 8px;
-    padding: 12px 36px;
-    font-size: 16px;
-}
-
-/* ================================================
    LEADERBOARD (v117)
    ================================================ */
 #lobby-leaderboard-panel {
@@ -2234,11 +2147,7 @@ input[type="range"]::-moz-range-thumb {
     align-items: center;
     justify-content: center;
     gap: 10px;
-    padding: 8px 14px;
-    background: rgba(42, 74, 122, 0.2);
-    border: 1px solid rgba(92, 154, 230, 0.3);
-    border-radius: 8px;
-    margin-bottom: 12px;
+    margin-bottom: 18px;
     flex-wrap: wrap;
 }
 
@@ -2251,23 +2160,6 @@ input[type="range"]::-moz-range-thumb {
 #user-record {
     color: #888;
     font-size: 12px;
-}
-
-.auth-logout-btn {
-    padding: 4px 10px;
-    font-size: 11px;
-    font-weight: 600;
-    background: #333;
-    color: #aaa;
-    border: 1px solid #555;
-    border-radius: 4px;
-    cursor: pointer;
-    transition: all 0.15s;
-}
-
-.auth-logout-btn:hover {
-    background: #444;
-    color: #ddd;
 }
 
 /* Rank Badge */
@@ -2843,26 +2735,6 @@ input[type="range"]::-moz-range-thumb {
 /* ================================================
    MY GAMES (v123 - Async Multiplayer)
    ================================================ */
-#my-games-list { max-height: 55vh; overflow-y: auto; width: 100%; }
-.my-game-card {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 10px 12px; margin: 6px 0; border-radius: 8px;
-    background: rgba(255,255,255,0.06); cursor: pointer;
-    transition: background 0.15s;
-}
-.my-game-card:active { background: rgba(255,255,255,0.12); }
-.my-game-card .game-card-left { flex: 1; min-width: 0; }
-.my-game-card .opponent-name { font-weight: 600; color: #eee; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.my-game-card .opponent-name .rank-badge { font-size: 11px; margin-left: 4px; }
-.my-game-card .game-score { color: #aaa; font-size: 12px; margin-top: 2px; }
-.my-game-card .game-time { color: #666; font-size: 11px; margin-top: 1px; }
-.my-game-card .turn-badge {
-    padding: 3px 8px; border-radius: 12px; font-size: 11px; font-weight: 600;
-    white-space: nowrap; margin-left: 8px; flex-shrink: 0;
-}
-.my-game-card .turn-badge.your-turn { background: #4caf50; color: #fff; }
-.my-game-card .turn-badge.waiting { background: #555; color: #aaa; }
-.my-game-card .turn-badge.needs-opponent { background: #ff9800; color: #fff; }
 .badge {
     background: #f44336; color: white; border-radius: 10px;
     padding: 1px 6px; font-size: 11px; margin-left: 6px;
@@ -2872,68 +2744,6 @@ input[type="range"]::-moz-range-thumb {
     0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(244,67,54,0.6); }
     50% { transform: scale(1.15); box-shadow: 0 0 8px 3px rgba(244,67,54,0.4); }
 }
-/* Notification dot on welcome Online button */
-#welcome-online { position: relative; }
-#welcome-online-badge {
-    position: absolute; top: -4px; right: -4px;
-    background: #f44336; color: white; border-radius: 10px;
-    padding: 1px 6px; font-size: 11px; font-weight: 700;
-    animation: badge-pulse 1.5s ease-in-out infinite;
-    display: none;
-}
-#async-ends-selector {
-    display: flex; gap: 8px; justify-content: center; margin: 8px 0;
-}
-#async-game-code { font-size: 16px; text-align: center; margin: 10px 0; color: #eee; }
-#async-code-text { font-size: 24px; font-weight: 700; letter-spacing: 4px; color: #4CAF50; }
-#async-join-code-input {
-    text-align: center; text-transform: uppercase; font-size: 20px; font-weight: 700;
-    letter-spacing: 4px; background: rgba(0,0,0,0.3); border: 1px solid #555;
-    color: #fff; padding: 10px; border-radius: 8px; width: 140px;
-}
-.my-game-card .forfeit-btn,
-.my-game-card .cancel-btn {
-    background: none; border: 1px solid #e53935; color: #e53935;
-    padding: 2px 6px; border-radius: 4px; font-size: 10px; cursor: pointer;
-    margin-left: 6px; flex-shrink: 0;
-}
-.my-game-card .cancel-btn { border-color: #888; color: #888; }
-.my-game-card .forfeit-btn:active { background: #e53935; color: #fff; }
-.my-game-card .cancel-btn:active { background: #888; color: #fff; }
-
-/* ================================================
-   FRIEND PICKER OVERLAY (v124 - Async Invite)
-   ================================================ */
-#friend-picker-overlay {
-    position: fixed; top: 0; left: 0; right: 0; bottom: 0;
-    background: rgba(0,0,0,0.7); z-index: 1200;
-    display: flex; align-items: center; justify-content: center;
-}
-.friend-picker-content {
-    background: rgba(20,20,45,0.97); border: 2px solid #5c9ae6;
-    border-radius: 12px; padding: 16px 20px; width: 300px;
-    max-height: 60vh; overflow-y: auto;
-}
-.friend-picker-header {
-    display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;
-}
-.friend-picker-header h3 { margin: 0; color: #fff; font-size: 16px; }
-.friend-picker-close {
-    background: none; border: none; color: #aaa; font-size: 22px; cursor: pointer; padding: 0 4px;
-}
-.friend-picker-item {
-    display: flex; align-items: center; gap: 8px;
-    padding: 8px 10px; border-radius: 6px;
-    background: rgba(42,74,122,0.15); margin-bottom: 4px;
-}
-.friend-picker-invite-btn { margin-left: auto; padding: 4px 10px !important; font-size: 11px !important; }
-.invite-friend-card-btn {
-    padding: 3px 8px; border-radius: 12px; font-size: 11px; font-weight: 600;
-    background: #2a4a7a; color: #fff; border: none; cursor: pointer;
-    margin-left: 4px; flex-shrink: 0;
-}
-.invite-friend-card-btn:active { background: #3a5a8a; }
-
 /* ================================================
    LOBBY TOAST (v125)
    ================================================ */
@@ -2952,33 +2762,6 @@ input[type="range"]::-moz-range-thumb {
     80% { opacity: 1; }
     100% { opacity: 0; }
 }
-
-/* ================================================
-   PENDING INVITE CARDS (v127b)
-   ================================================ */
-.pending-invite-card {
-    border: 1px solid rgba(76, 175, 80, 0.5) !important;
-    background: rgba(76, 175, 80, 0.08) !important;
-}
-.invite-accept-btn, .invite-deny-btn {
-    padding: 4px 12px;
-    border-radius: 6px;
-    font-size: 12px;
-    font-weight: 600;
-    border: none;
-    cursor: pointer;
-    flex-shrink: 0;
-}
-.invite-accept-btn {
-    background: #4CAF50;
-    color: #fff;
-}
-.invite-accept-btn:active { background: #388E3C; }
-.invite-deny-btn {
-    background: #666;
-    color: #fff;
-}
-.invite-deny-btn:active { background: #888; }
 
 /* ================================================
    PRESENCE DOT (v128)
@@ -3346,4 +3129,128 @@ body.online-game #sweep-control { display: none; }
     #controls-panel { gap: 4px; padding: 3px 8px; }
     #throw-btn, #sweep-toggle-btn { min-height: 42px; }
     #settings-wrapper > button, #game-tools button { min-height: 36px; }
+}
+
+/* ================================================
+   v138: HOME SCREEN
+   ================================================ */
+.home-games { text-align: left; }
+.home-games h2 {
+    margin: 0 0 6px;
+    font-size: 13px;
+    font-weight: 600;
+    color: #aab;
+}
+.home-games h2:not(:first-child) { margin-top: 14px; }
+#home-now:not(:empty) { margin-bottom: 18px; }
+#home-waiting:not(:empty) { margin-top: 18px; }
+
+.home-game {
+    display: flex;
+    align-items: stretch;
+    margin-bottom: 8px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid #334;
+    border-radius: 12px;
+    overflow: hidden;
+}
+.home-game.wants-you { background: rgba(46, 125, 50, 0.22); border-color: #43a047; }
+.home-game button { background: none; border: none; color: #fff; cursor: pointer; font: inherit; }
+.home-game-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 4px 10px 14px;
+    text-align: left;
+}
+.home-game-main:hover { background: rgba(255, 255, 255, 0.06); }
+.home-game-text { flex: 1; min-width: 0; }
+.home-game-text strong,
+.home-game-text small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-game-text strong { font-size: 15px; }
+.home-game-text small { margin-top: 2px; font-size: 12px; color: #aab; }
+.home-game-go { flex-shrink: 0; font-size: 13px; color: #aab; }
+.wants-you .home-game-go {
+    padding: 8px 16px;
+    font-size: 14px;
+    font-weight: 700;
+    color: #fff;
+    background: #2e7d32;
+    border-radius: 8px;
+}
+.home-game .home-game-x { flex: 0 0 44px; min-height: 44px; font-size: 13px; color: #889; }
+.home-game .home-game-x:hover { color: #fff; }
+
+#welcome-content > .turn-alerts-btn { width: 100%; margin-top: 12px; }
+#welcome-content > .turn-alerts-btn.enabled { display: none; }
+
+#home-log-in {
+    min-height: 44px;
+    margin-top: 10px;
+    background: none;
+    border: none;
+    color: #aab;
+    font-size: 14px;
+    cursor: pointer;
+}
+#home-log-in strong { color: #90caf9; }
+
+#home-more { margin-top: 8px; }
+#home-more summary {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 16px;
+    font-size: 14px;
+    color: #aab;
+    cursor: pointer;
+    list-style: none;
+}
+#home-more summary::-webkit-details-marker { display: none; }
+#home-more summary::after { content: '\25BE'; margin-left: 6px; }
+#home-more[open] summary::after { content: '\25B4'; }
+#home-more-items { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+#home-more-items button {
+    min-height: 44px;
+    padding: 8px;
+    font-size: 14px;
+    color: #ccd;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid #334;
+    border-radius: 8px;
+    cursor: pointer;
+}
+#feedback-link { margin-top: 10px; }
+
+/* Play a friend */
+#friend-ends-selector { display: flex; align-items: center; gap: 8px; color: #bbb; font-size: 14px; }
+#friend-ends-selector .ends-btn { width: 44px; height: 44px; }
+#invite-link-btn,
+#find-player-btn,
+#play-friend-back { width: 100%; }
+#invite-link-result { width: 100%; }
+#invite-link-result #invite-link-msg { margin-bottom: 8px; color: #81c784; }
+#invite-link-text {
+    width: 100%;
+    padding: 10px;
+    font-size: 14px;
+    text-align: center;
+    color: #fff;
+    background: rgba(0, 0, 0, 0.3);
+    border: 1px solid #556;
+    border-radius: 8px;
+}
+#play-friend-list { width: 100%; max-height: 40vh; overflow-y: auto; }
+#play-friend-list .friend-name { flex: 1; text-align: left; }
+#play-friend-list .friend-invite-btn,
+#friend-search-results .friend-invite-btn,
+#friends-list .friend-invite-btn { min-height: 36px; padding: 4px 14px; font-size: 13px; }
+
+/* Smallest phones: the note goes under the button's name */
+@media (max-width: 360px) {
+    .welcome-btn { display: grid; grid-template-columns: 40px 1fr; gap: 0 12px; padding: 12px 16px; }
+    .welcome-btn-icon { grid-row: span 2; align-self: center; }
+    .welcome-btn-desc { margin-left: 0; }
 }

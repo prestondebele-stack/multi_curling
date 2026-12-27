@@ -509,15 +509,7 @@
                 return;
             }
             if (msg.type === 'open_game' && msg.gameCode) {
-                const code = String(msg.gameCode).toUpperCase();
-                if (gameState.onlineMode && gameState.roomCode === code) {
-                    CurlingNetwork.requestState();
-                } else if (CurlingNetwork.isConnected()) {
-                    CurlingNetwork.sendResumeGame(code);
-                } else {
-                    _pendingResumeCode = code;
-                    CurlingNetwork.verifyConnection();
-                }
+                openFromAlert(String(msg.gameCode).toUpperCase(), msg.kind === 'invite');
             }
         });
     }
@@ -701,17 +693,20 @@
 
     function renderGameSwitcher() {
         const bar = document.getElementById('game-switcher');
-        const others = !gameState.onlineMode || !gameState.persisted ? [] : myGamesList
-            .filter(g => !g.isWaiting && !g.isPendingInvite && g.gameCode !== gameState.roomCode)
-            .sort((a, b) => Number(b.isMyTurn) - Number(a.isMyTurn));
+        // Against the computer or in Pass & Play, only what needs this player
+        const wants = (g) => g.isMyTurn || g.isPendingInvite;
+        const others = !isSignedIn() || (gameState.onlineMode && !gameState.persisted) ? [] : myGamesList
+            .filter(g => !g.isWaiting && g.gameCode !== gameState.roomCode && (gameState.onlineMode || wants(g)))
+            .sort((a, b) => Number(wants(b)) - Number(wants(a)));
         bar.innerHTML = '';
         for (const g of others) {
             const btn = document.createElement('button');
             btn.type = 'button';
-            btn.className = 'switch-game-btn' + (g.isMyTurn ? ' my-turn' : '');
-            btn.textContent = (g.opponentName || 'Opponent') + (g.isMyTurn ? ' \u00B7 your turn' : '');
+            btn.className = 'switch-game-btn' + (wants(g) ? ' my-turn' : '');
+            btn.textContent = (g.opponentName || 'Opponent') + (g.isPendingInvite ? ' invited you' : g.isMyTurn ? ' \u00B7 your turn' : '');
             btn.addEventListener('click', () => {
                 btn.disabled = true;
+                if (g.isPendingInvite) { openFromAlert(g.gameCode, true); return; }
                 if (!CurlingNetwork.sendResumeGame(g.gameCode)) {
                     // Connection is down: the reconnect picks up the game we just chose
                     ConnStatus.show('Reconnecting\u2026');
@@ -759,9 +754,7 @@
         VIEW.followStone = false;
         resetGame();
         updateModeUI();
-        showLobbyScreen();
-        showLobbyPanel('lobby-my-games-panel');
-        CurlingNetwork.sendGetMyGames();
+        showWelcome();
     }
 
     // Small status pill: "Reconnecting…" / "Synced"
@@ -1042,7 +1035,10 @@
             return s ? `Continue \u00B7 End ${s.currentEnd} \u00B7 ${s.redScore}\u2013${s.yellowScore}` : fallback;
         }
 
-        return { open, park, save, clear, restart, confirmRestart, describe };
+        const onScreen = () => !!mode && !gameState.onlineMode && !homeOpen &&
+            document.getElementById('lobby-screen').style.display === 'none';
+
+        return { open, park, save, clear, restart, confirmRestart, describe, onScreen };
     })();
 
     function selectDifficulty(level) {
@@ -1632,15 +1628,6 @@
             enableControlsForHuman();
             document.getElementById('throw-btn').disabled = false;
         }
-    });
-
-    // v116: Quick guide popup — shown once after first online login
-    function showQuickGuide() {
-        document.getElementById('quick-guide-overlay').style.display = 'flex';
-    }
-
-    document.getElementById('quick-guide-dismiss').addEventListener('click', () => {
-        document.getElementById('quick-guide-overlay').style.display = 'none';
     });
 
     function showGameOver() {
@@ -4049,32 +4036,21 @@
         }
     }
 
+    // One panel at a time, over the home screen
     function showLobbyPanel(panelId) {
-        const panels = ['lobby-menu', 'lobby-join-panel', 'lobby-queue-panel', 'lobby-starting-panel', 'auth-panel', 'lobby-friends-panel', 'lobby-leaderboard-panel', 'lobby-history-panel', 'lobby-best-shots-panel', 'lobby-my-games-panel', 'create-async-panel', 'join-async-panel'];
+        const panels = ['lobby-opening-panel', 'lobby-join-panel', 'lobby-queue-panel', 'lobby-starting-panel', 'auth-panel', 'lobby-friends-panel', 'lobby-leaderboard-panel', 'lobby-history-panel', 'lobby-best-shots-panel', 'play-friend-panel'];
         panels.forEach(id => {
-            const el = document.getElementById(id);
-            if (el) el.style.display = id === panelId ? 'flex' : 'none';
+            document.getElementById(id).style.display = id === panelId ? 'flex' : 'none';
         });
-        // Always sync friends/leaderboard button visibility when showing lobby menu
-        if (panelId === 'lobby-menu') {
-            const isLoggedIn = !!localStorage.getItem('curling_token');
-            document.getElementById('lobby-friends').style.display = isLoggedIn ? 'block' : 'none';
-            document.getElementById('lobby-leaderboard').style.display = isLoggedIn ? 'block' : 'none';
-            document.getElementById('lobby-history').style.display = isLoggedIn ? 'block' : 'none';
-            document.getElementById('lobby-best-shots').style.display = isLoggedIn ? 'block' : 'none';
-            document.getElementById('lobby-my-games').style.display = isLoggedIn ? 'block' : 'none';
-        }
+        const lobby = document.getElementById('lobby-screen');
+        lobby.style.display = 'flex';
+        lobby.scrollTop = 0;
+        homeOpen = false;
+        document.getElementById('welcome-screen').style.display = 'none';
     }
 
-    function showLobbyScreen() {
-        document.getElementById('lobby-screen').style.display = 'flex';
-        showLobbyPanel('lobby-menu');
-        // v116: Show quick guide once on first visit to online lobby
-        if (!localStorage.getItem('curling_guide_shown')) {
-            localStorage.setItem('curling_guide_shown', '1');
-            showQuickGuide();
-        }
-    }
+    const lobbyPanelOpen = (id) => document.getElementById('lobby-screen').style.display !== 'none' &&
+        document.getElementById(id).style.display !== 'none';
 
     function hideLobbyScreen() {
         document.getElementById('lobby-screen').style.display = 'none';
@@ -4255,24 +4231,21 @@
 
         container.innerHTML = friends.map(f => {
             const statusLabel = f.status === 'in_game' ? 'In Game' : f.status === 'online' ? 'Online' : 'Offline';
-            const canInvite = f.status === 'online';
             const rankHtml = f.rank ? `<span class="rank-badge friend-rank" style="background:${f.rank.color}">${f.rank.name}</span>` : '';
             return `<div class="friend-item" data-user-id="${f.userId}">
                 <div class="friend-status-dot ${f.status}"></div>
                 <span class="friend-name">${f.username}</span>
                 ${rankHtml}
                 <span class="friend-status-text">${statusLabel}</span>
-                <button class="friend-invite-btn" data-user-id="${f.userId}" ${canInvite ? '' : 'disabled'}>${canInvite ? 'Invite' : statusLabel}</button>
+                <button class="friend-invite-btn" data-user-id="${f.userId}">Invite</button>
                 <button class="friend-remove-btn" data-user-id="${f.userId}" title="Remove friend">\u2715</button>
             </div>`;
         }).join('');
 
         container.querySelectorAll('.friend-invite-btn').forEach(btn => {
             btn.addEventListener('click', () => {
-                const userId = parseInt(btn.dataset.userId);
-                CurlingNetwork.sendGameInvite(userId);
-                btn.textContent = 'Sent';
                 btn.disabled = true;
+                inviteFriend(parseInt(btn.dataset.userId));
             });
         });
 
@@ -4428,204 +4401,226 @@
         });
     }
 
-    // v126: Update welcome screen Online button badge
-    function updateWelcomeBadge(count) {
-        const el = document.getElementById('welcome-online-badge');
-        if (!el) return;
-        if (count > 0) {
-            el.textContent = count;
-            el.style.display = 'inline-block';
-        } else {
-            el.style.display = 'none';
-        }
-        // v129: Update PWA app icon badge (home screen installs)
-        if ('setAppBadge' in navigator) {
-            if (count > 0) {
-                navigator.setAppBadge(count).catch(() => {});
-            } else {
-                navigator.clearAppBadge().catch(() => {});
-            }
-        }
+    // The number on the app icon (home screen installs)
+    function updateAppBadge(count) {
+        if (!('setAppBadge' in navigator)) return;
+        (count > 0 ? navigator.setAppBadge(count) : navigator.clearAppBadge()).catch(() => { });
     }
 
-    // v126: Show cached turn count on welcome screen immediately
-    (function() {
-        const cached = parseInt(localStorage.getItem('curling_my_turn_count'), 10);
-        if (cached > 0) updateWelcomeBadge(cached);
-    })();
+    // --------------------------------------------------------
+    // HOME: invites and games waiting for you, then games waiting on them
+    // --------------------------------------------------------
+    const isSignedIn = () => !!localStorage.getItem('curling_token');
 
-    // v123: Render My Games list
-    function renderMyGames(games) {
-        const container = document.getElementById('my-games-list');
-        const emptyMsg = document.getElementById('my-games-empty');
-        const badge = document.getElementById('my-games-badge');
+    function timeAgo(dateStr) {
+        if (!dateStr) return '';
+        const mins = Math.floor((Date.now() - new Date(dateStr).getTime()) / 60000);
+        if (mins < 1) return 'just now';
+        if (mins < 60) return mins + 'm ago';
+        const hrs = Math.floor(mins / 60);
+        return hrs < 24 ? hrs + 'h ago' : Math.floor(hrs / 24) + 'd ago';
+    }
 
-        if (!games || games.length === 0) {
-            container.innerHTML = '';
-            emptyMsg.style.display = 'block';
-            badge.style.display = 'none';
+    function homeCard(g) {
+        const ends = (g.totalEnds || 4) + ' ends';
+        const wantsYou = g.isPendingInvite || g.isMyTurn;
+        const card = (title, sub, act, label, x, xLabel) => `<div class="home-game${wantsYou ? ' wants-you' : ''}">
+                <button type="button" class="home-game-main" data-act="${act}" data-code="${g.gameCode}">
+                    <span class="home-game-text"><strong>${title}</strong><small>${sub}</small></span>
+                    <span class="home-game-go">${label}</span>
+                </button>
+                <button type="button" class="home-game-x" data-act="${x}" data-code="${g.gameCode}" aria-label="${xLabel}" title="${xLabel}">\u2715</button>
+            </div>`;
+        if (g.isPendingInvite) return card(g.opponentName || 'Someone', 'Invited you \u00B7 ' + ends, 'join', 'Play', 'decline', 'Decline invite');
+        if (g.isWaiting) {
+            return card(g.invitedUsername || 'Your invite link', (g.invitedUsername ? 'Has not answered yet' : 'Nobody has joined yet') + ' \u00B7 ' + ends,
+                'share', 'Send link', 'cancel', 'Cancel this game');
+        }
+        const [mine, theirs] = g.myTeam === 'red' ? [g.redScore, g.yellowScore] : [g.yellowScore, g.redScore];
+        const dot = `<span class="presence-dot" style="background:${g.opponentOnline ? '#4caf50' : '#888'}"></span>`;
+        return card(dot + (g.opponentName || 'Opponent'),
+            `End ${g.currentEnd || 1} of ${g.totalEnds || 4} \u00B7 You ${mine || 0}\u2013${theirs || 0}` + (g.isMyTurn ? '' : ` \u00B7 ${timeAgo(g.lastMoveAt)}`),
+            'play', g.isMyTurn ? 'Play' : 'Their turn', 'forfeit', 'Forfeit this game');
+    }
+
+    function renderHomeGames() {
+        const games = isSignedIn() ? myGamesList : [];
+        const section = (title, list) => list.length ? `<h2>${title}</h2>` + list.map(homeCard).join('') : '';
+        const active = games.filter(g => !g.isPendingInvite && !g.isWaiting);
+        document.getElementById('home-now').innerHTML =
+            section('Invites', games.filter(g => g.isPendingInvite)) + section('Your turn', active.filter(g => g.isMyTurn));
+        document.getElementById('home-waiting').innerHTML =
+            section('Waiting', [...active.filter(g => !g.isMyTurn), ...games.filter(g => g.isWaiting)]);
+        document.getElementById('welcome-subtitle').style.display = games.length ? 'none' : '';
+    }
+
+    function onHomeGameTap(e) {
+        const btn = e.target.closest('button[data-act]');
+        if (!btn) return;
+        const code = btn.dataset.code;
+        const drop = () => {
+            myGamesList = myGamesList.filter(g => g.gameCode !== code);
+            renderHomeGames();
+        };
+        switch (btn.dataset.act) {
+            case 'join': openFromAlert(code, true); break;
+            case 'play': openFromAlert(code, false); break;
+            case 'share': shareGameLink(code).then(result => {
+                if (result === 'copied') showLobbyToast('Link copied. Paste it to your friend.');
+                if (result === 'shown') { showPlayFriend(); showInviteLink(code, 'Copy this link and send it to your friend:'); }
+            }); break;
+            case 'decline': whenSignedIn(() => CurlingNetwork.sendDeclineInvite(code)); drop(); break;
+            case 'cancel':
+                if (confirm('Cancel this game?')) {
+                    if (unsentCode === code) unsentCode = null; whenSignedIn(() => CurlingNetwork.sendCancelGame(code)); drop(); }
+                break;
+            case 'forfeit':
+                if (confirm('Forfeit this game? Your opponent will win.')) { whenSignedIn(() => CurlingNetwork.sendForfeitGame(code)); drop(); }
+                break;
+        }
+    }
+    document.getElementById('home-now').addEventListener('click', onHomeGameTap);
+    document.getElementById('home-waiting').addEventListener('click', onHomeGameTap);
+
+    // --------------------------------------------------------
+    // SIGNING IN: whenSignedIn(fn) runs fn now, or right after the connection
+    // and login (or sign-up) that it takes to get there
+    // --------------------------------------------------------
+    let signedInNow = false; // on this connection
+    let afterSignIn = null;
+
+    function updateHomeAccount() {
+        const on = isSignedIn();
+        document.getElementById('user-info-bar').style.display = on ? 'flex' : 'none';
+        document.getElementById('logged-in-as').textContent = localStorage.getItem('curling_username') || '';
+        document.getElementById('home-log-in').style.display = on ? 'none' : '';
+        document.getElementById('auth-logout').style.display = on ? '' : 'none';
+        PushSetup.updateButtons();
+    }
+
+    function goOnline() {
+        const fresh = !CurlingNetwork.isConnected();
+        if (fresh) signedInNow = false;
+        return CurlingNetwork.connect(SERVER_URL).then(() => {
+            if (fresh) CurlingNetwork.sendGetGoogleClientId();
+            if (isSignedIn() && !signedInNow) CurlingNetwork.sendTokenLogin(localStorage.getItem('curling_token'));
+        });
+    }
+
+    function whenSignedIn(fn) {
+        if (isSignedIn() && signedInNow && CurlingNetwork.isConnected()) { fn(); return; }
+        afterSignIn = fn;
+        if (!isSignedIn()) showAuthPanel();
+        goOnline().catch((err) => {
+            console.error('[CONNECT] Failed to connect to server:', err);
+            showLobbyToast('No connection. Check your internet and try again.');
+            if (!isSignedIn()) { clearPendingGame(); showWelcome(); }
+            // A game keeps waiting for the connection; anything else must not pop up later
+            if (!_pendingJoinCode && !_pendingResumeCode) afterSignIn = null;
+        });
+    }
+
+    // Login and sign-up forms: the connection may have dropped while the player
+    // was off in a password app
+    function sendWhenOnline(send) {
+        goOnline().then(send).catch(() => showLobbyToast('No connection. Check your internet and try again.'));
+    }
+
+    // A game from an alert, an invite, a link or the home screen
+    function openFromAlert(code, isInvite) {
+        if (gameState.onlineMode && gameState.roomCode === code) {
+            CurlingNetwork.requestState();
             return;
         }
-        emptyMsg.style.display = 'none';
+        _pendingJoinCode = isInvite ? code : null;
+        _pendingResumeCode = isInvite ? null : code;
+        if (isSignedIn()) showLobbyPanel('lobby-opening-panel');
+        whenSignedIn(openPendingGame);
+        document.getElementById('join-invite-banner').style.display = isInvite && !isSignedIn() ? 'block' : 'none';
+    }
 
-        // v127b: Badge counts my-turn games + pending invites
-        const myTurnCount = games.filter(g => g.isMyTurn && !g.isWaiting).length;
-        const pendingInviteCount = games.filter(g => g.isPendingInvite).length;
-        const badgeCount = myTurnCount + pendingInviteCount;
-        if (badgeCount > 0) {
-            badge.textContent = badgeCount;
-            badge.style.display = 'inline';
-        } else {
-            badge.style.display = 'none';
+    // The codes stay pending until the server answers, so a connection that
+    // drops right now asks again when it is back
+    function openPendingGame() {
+        showLobbyPanel('lobby-opening-panel');
+        if (_pendingJoinCode) CurlingNetwork.joinRoom(_pendingJoinCode);
+        else CurlingNetwork.sendResumeGame(_pendingResumeCode);
+    }
+
+    function clearPendingGame() {
+        _pendingJoinCode = _pendingResumeCode = null;
+    }
+
+    // --------------------------------------------------------
+    // PLAY A FRIEND: a link for anyone, one tap for friends
+    // --------------------------------------------------------
+    const onGameCreated = []; // what to do with each game we asked for, in order
+    let unsentCode = null;    // a game whose link was not sent after all
+
+    function createGame(then) {
+        if (unsentCode) {
+            const code = unsentCode;
+            unsentCode = null;
+            then(code);
+            return;
         }
+        whenSignedIn(() => {
+            onGameCreated.push(then);
+            CurlingNetwork.sendCreateAsyncGame(parseInt(document.querySelector('#friend-ends-selector .ends-btn.active').dataset.ends));
+        });
+    }
 
-        function timeAgo(dateStr) {
-            if (!dateStr) return '';
-            const diff = Date.now() - new Date(dateStr).getTime();
-            const mins = Math.floor(diff / 60000);
-            if (mins < 1) return 'just now';
-            if (mins < 60) return mins + 'm ago';
-            const hrs = Math.floor(mins / 60);
-            if (hrs < 24) return hrs + 'h ago';
-            const days = Math.floor(hrs / 24);
-            return days + 'd ago';
+    function inviteFriend(userId) {
+        createGame(code => CurlingNetwork.sendGameInvite(userId, code));
+    }
+
+    // Phones get their own share sheet; computers get the link copied
+    async function shareGameLink(code) {
+        const url = gameLink(code);
+        const text = 'Play me at curling! Tap to join my game:';
+        if (navigator.share && window.matchMedia('(pointer: coarse)').matches) {
+            try {
+                await navigator.share({ title: 'Online Curling', text, url });
+                return 'shared';
+            } catch (e) {
+                if (e.name === 'AbortError') return 'cancelled';
+            }
         }
+        try {
+            await navigator.clipboard.writeText(text + ' ' + url);
+            return 'copied';
+        } catch (_) {
+            return 'shown';
+        }
+    }
+    const gameLink = (code) => window.location.origin + '/?join=' + code;
 
-        container.innerHTML = games.map(game => {
-            // v127b: Pending invite card (someone invited me)
-            if (game.isPendingInvite) {
-                const rankBadge = game.opponentRank
-                    ? `<span class="rank-badge" style="background:${game.opponentRank.color};color:${(game.opponentRank.color === '#ffd54f' || game.opponentRank.color === '#e0e0e0') ? '#333' : '#fff'}">${game.opponentRank.name}</span>`
-                    : '';
-                return `<div class="my-game-card pending-invite-card" data-code="${game.gameCode}">
-                    <div class="game-card-left">
-                        <div class="opponent-name">\u{1F4EC} ${game.opponentName || 'Someone'} ${rankBadge}</div>
-                        <div class="game-score">${game.totalEnds || 4} ends \u2022 Invited you!</div>
-                    </div>
-                    <button class="invite-accept-btn" data-code="${game.gameCode}">Accept</button>
-                    <button class="invite-deny-btn" data-code="${game.gameCode}">Deny</button>
-                </div>`;
-            }
+    function showInviteLink(code, message) {
+        document.getElementById('invite-link-result').style.display = 'block';
+        document.getElementById('invite-link-msg').textContent = message;
+        document.getElementById('invite-link-text').value = gameLink(code);
+    }
 
-            const oppName = game.opponentName || (game.invitedUsername ? 'Invited: ' + game.invitedUsername : 'Waiting...');
-            const rankBadge = game.opponentRank
-                ? `<span class="rank-badge" style="background:${game.opponentRank.color};color:${(game.opponentRank.color === '#ffd54f' || game.opponentRank.color === '#e0e0e0') ? '#333' : '#fff'}">${game.opponentRank.name}</span>`
-                : '';
-            const score = `${game.redScore || 0} - ${game.yellowScore || 0}`;
-            const endInfo = `End ${game.currentEnd || 1}/${game.totalEnds || 4}`;
-            const lastMove = timeAgo(game.lastMoveAt);
+    function showPlayFriend() {
+        showLobbyPanel('play-friend-panel');
+        document.getElementById('invite-link-result').style.display = 'none';
+        document.getElementById('invite-link-btn').disabled = false;
+        renderPlayFriendList();
+        CurlingNetwork.getFriendsList();
+    }
 
-            let statusClass, statusText;
-            if (game.isWaiting) {
-                statusClass = 'needs-opponent';
-                statusText = 'Share Code';
-            } else if (game.isMyTurn) {
-                statusClass = 'your-turn';
-                statusText = 'Your Turn';
-            } else {
-                statusClass = 'waiting';
-                statusText = 'Waiting...';
-            }
-
-            return `<div class="my-game-card" data-code="${game.gameCode}">
-                <div class="game-card-left">
-                    <div class="opponent-name">${game.opponentName && !game.isWaiting ? '<span class="presence-dot" style="background:' + (game.opponentOnline ? '#4caf50' : '#888') + '"></span>' : ''}${oppName} ${rankBadge}</div>
-                    <div class="game-score">${score} \u2022 ${endInfo}</div>
-                    ${lastMove ? `<div class="game-time">${lastMove}</div>` : ''}
-                </div>
-                ${game.isWaiting ? `<button class="invite-friend-card-btn" data-code="${game.gameCode}">Invite</button>` : ''}
-                <span class="turn-badge ${statusClass}">${statusText}</span>
-                <button class="${game.isWaiting ? 'cancel-btn' : 'forfeit-btn'}" data-code="${game.gameCode}" title="${game.isWaiting ? 'Cancel' : 'Forfeit'}">X</button>
-            </div>`;
-        }).join('');
-
-        // v127b: Wire up accept/deny buttons on pending invite cards
-        container.querySelectorAll('.invite-accept-btn').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                const code = btn.dataset.code;
-                CurlingNetwork.sendJoinAsyncGame(code);
-                btn.textContent = 'Joining...';
-                btn.disabled = true;
-            });
-        });
-        container.querySelectorAll('.invite-deny-btn').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                const code = btn.dataset.code;
-                CurlingNetwork.sendDeclineInvite(code);
-                btn.closest('.my-game-card').remove();
-                if (container.children.length === 0) {
-                    emptyMsg.style.display = 'block';
-                    badge.style.display = 'none';
-                }
-            });
-        });
-
-        // Wire up game card clicks
-        container.querySelectorAll('.my-game-card').forEach(card => {
-            card.addEventListener('click', (e) => {
-                if (e.target.classList.contains('forfeit-btn') || e.target.classList.contains('cancel-btn')) return;
-                if (e.target.classList.contains('invite-accept-btn') || e.target.classList.contains('invite-deny-btn')) return;
-                if (card.classList.contains('pending-invite-card')) return; // skip click-to-play for invites
-                const code = card.dataset.code;
-                const game = games.find(g => g.gameCode === code);
-                if (game && game.isWaiting) {
-                    // Show/copy the code for sharing
-                    const shareText = `Join my Online Curling game! Code: ${code}\n${window.location.origin}?join=${code}`;
-                    if (navigator.share) {
-                        navigator.share({ title: 'Online Curling', text: shareText }).catch(() => {});
-                    } else if (navigator.clipboard) {
-                        navigator.clipboard.writeText(shareText).then(() => {
-                            card.querySelector('.turn-badge').textContent = 'Copied!';
-                            setTimeout(() => { card.querySelector('.turn-badge').textContent = 'Share Code'; }, 2000);
-                        });
-                    }
-                } else {
-                    CurlingNetwork.sendResumeGame(code);
-                }
-            });
-        });
-
-        // Wire up forfeit buttons (active games only — affects record)
-        container.querySelectorAll('.forfeit-btn').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                const code = btn.dataset.code;
-                if (confirm('Forfeit this game? Your opponent will win.')) {
-                    CurlingNetwork.sendForfeitGame(code);
-                    btn.closest('.my-game-card').remove();
-                    if (container.children.length === 0) {
-                        emptyMsg.style.display = 'block';
-                        badge.style.display = 'none';
-                    }
-                }
-            });
-        });
-
-        // v125b: Wire up cancel buttons (waiting games — no record impact)
-        container.querySelectorAll('.cancel-btn').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                const code = btn.dataset.code;
-                if (confirm('Cancel this game?')) {
-                    CurlingNetwork.sendCancelGame(code);
-                    btn.closest('.my-game-card').remove();
-                    if (container.children.length === 0) {
-                        emptyMsg.style.display = 'block';
-                        badge.style.display = 'none';
-                    }
-                }
-            });
-        });
-
-        // v124: Wire up invite friend buttons on waiting game cards
-        container.querySelectorAll('.invite-friend-card-btn').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                openFriendPicker(btn.dataset.code);
-            });
-        });
+    function renderPlayFriendList() {
+        const list = document.getElementById('play-friend-list');
+        const order = { online: 0, in_game: 1, offline: 2 };
+        list.innerHTML = [...friendsList].sort((a, b) => order[a.status] - order[b.status]).map(f => `<div class="friend-item">
+                <div class="friend-status-dot ${f.status}"></div>
+                <span class="friend-name">${f.username}</span>
+                <button class="friend-invite-btn" data-user-id="${f.userId}">Invite</button>
+            </div>`).join('');
+        list.querySelectorAll('.friend-invite-btn').forEach(btn => btn.addEventListener('click', () => {
+            btn.disabled = true;
+            inviteFriend(parseInt(btn.dataset.userId));
+        }));
     }
 
     function renderPendingRequests(incoming, outgoing) {
@@ -4671,6 +4666,9 @@
     }
 
     function updateFriendsBadge(count) {
+        const more = document.getElementById('home-more-badge');
+        more.textContent = count;
+        more.style.display = count > 0 ? '' : 'none';
         const btn = document.getElementById('lobby-friends');
         let badge = btn.querySelector('.friend-notification-badge');
         if (count > 0) {
@@ -4704,69 +4702,15 @@
     }
 
     // v125: Lobby toast notifications
-    function showLobbyToast(message) {
+    function showLobbyToast(message, ms) {
         const container = document.getElementById('lobby-toast-container');
         if (!container) return;
         const toast = document.createElement('div');
         toast.className = 'lobby-toast';
         toast.textContent = message;
+        if (ms) toast.style.animationDuration = ms + 'ms';
         container.appendChild(toast);
-        setTimeout(() => { toast.remove(); }, 3000);
-    }
-
-    // v124: Friend picker for async game invites
-    let _friendPickerGameCode = null; // v126d: track open picker for re-render
-
-    function openFriendPicker(gameCode) {
-        const overlay = document.getElementById('friend-picker-overlay');
-        const list = document.getElementById('friend-picker-list');
-        _friendPickerGameCode = gameCode;
-
-        // Show cached list immediately if available, otherwise loading state
-        if (friendsList.length > 0) {
-            renderFriendPicker(friendsList, gameCode);
-        } else {
-            list.innerHTML = '<p style="color:#aaa;font-size:13px;text-align:center;">Loading friends...</p>';
-        }
-        overlay.style.display = 'flex';
-
-        // Always refresh — response will re-render the picker via onFriendsList
-        CurlingNetwork.getFriendsList();
-    }
-
-    function renderFriendPicker(friends, gameCode) {
-        const list = document.getElementById('friend-picker-list');
-        if (friends.length === 0) {
-            list.innerHTML = '<p style="color:#888;font-size:13px;text-align:center;">No friends yet. Add friends first!</p>';
-            return;
-        }
-        const statusOrder = { online: 0, in_game: 1, offline: 2 };
-        const sorted = [...friends].sort((a, b) => (statusOrder[a.status] || 2) - (statusOrder[b.status] || 2));
-
-        list.innerHTML = sorted.map(f => {
-            const statusLabel = f.status === 'in_game' ? 'In Game' : f.status === 'online' ? 'Online' : 'Offline';
-            const rankHtml = f.rank ? `<span class="rank-badge friend-rank" style="background:${f.rank.color}">${f.rank.name}</span>` : '';
-            return `<div class="friend-picker-item">
-                <div class="friend-status-dot ${f.status}"></div>
-                <span class="friend-name">${f.username}</span>
-                ${rankHtml}
-                <span class="friend-status-text">${statusLabel}</span>
-                <button class="friend-picker-invite-btn lobby-btn" data-user-id="${f.userId}">Invite</button>
-            </div>`;
-        }).join('');
-
-        list.querySelectorAll('.friend-picker-invite-btn').forEach(btn => {
-            btn.addEventListener('click', () => {
-                CurlingNetwork.sendGameInvite(parseInt(btn.dataset.userId), gameCode);
-                btn.textContent = 'Sent!';
-                btn.disabled = true;
-            });
-        });
-    }
-
-    function closeFriendPicker() {
-        document.getElementById('friend-picker-overlay').style.display = 'none';
-        _friendPickerGameCode = null;
+        setTimeout(() => { toast.remove(); }, ms || 3000);
     }
 
     // ---- QUICK CHAT ----
@@ -4933,6 +4877,9 @@
             SeatTaken.hide();
             showOnlineTeamBadge();
             updateScoreboardNames();
+            document.getElementById('mode-online').classList.add('active');
+            for (const id of ['mode-1p', 'mode-2p']) document.getElementById(id).classList.remove('active');
+            for (const id of ['difficulty-selector', 'ends-selector-local']) document.getElementById(id).classList.add('hidden');
             document.getElementById('chat-btn').style.display = '';
             document.getElementById('sync-btn').style.display = '';
             updateModeUI();
@@ -4940,6 +4887,14 @@
         }
 
         CurlingNetwork.onGameStart(({ yourTeam, opponent, totalEnds, isAsync, roomCode, opponentOnline, gameState: snap }) => {
+            // A friend joined the game we made while we play the computer: don't
+            // take the board away, just let them know (onInviteAccepted)
+            if (isAsync && yourTeam === 'red' && LocalGame.onScreen()) {
+                CurlingNetwork.sendLeaveCurrentGame();
+                CurlingNetwork.forgetGame();
+                return;
+            }
+            clearPendingGame();
             const wasInThisGame = gameState.onlineMode && gameState.roomCode === roomCode && !!gameState.myTeam;
             LocalGame.park();
             gameState.myTeam = yourTeam;
@@ -5217,6 +5172,7 @@
         });
 
         CurlingNetwork.onRoomError(({ error, code }) => {
+            clearPendingGame();
             const joinError = document.getElementById('join-error');
             if (error === 'Room not found') {
                 joinError.textContent = 'This game room no longer exists. Ask your friend for a new link.';
@@ -5234,13 +5190,13 @@
         });
 
         CurlingNetwork.onRoomExpired(() => {
-            showLobbyPanel('lobby-menu');
+            showWelcome();
         });
 
         // Rejoined our seat (after reconnect, app switch, reload, push tap, deploy)
         CurlingNetwork.onReconnected(({ yourTeam, gameState: serverState, opponent, isAsync, roomCode, opponentOnline }) => {
             console.log('[GAME] onReconnected: team=' + yourTeam + ' room=' + roomCode + ' seq=' + (serverState && serverState.seq));
-            gameState._pendingAsyncResume = null;
+            clearPendingGame();
             const switchingGames = gameState.roomCode && roomCode && gameState.roomCode !== roomCode;
             LocalGame.park();
             gameState.myTeam = yourTeam;
@@ -5262,9 +5218,11 @@
         });
 
         CurlingNetwork.onDisconnect(() => {
-            console.log('[GAME] onDisconnect — disabling throw button');
+            console.log('[GAME] onDisconnect');
+            signedInNow = false;
+            if (!gameState.onlineMode) return; // a game against the computer plays on
             document.getElementById('throw-btn').disabled = true;
-            if (gameState.onlineMode) ConnStatus.show('Reconnecting…');
+            ConnStatus.show('Reconnecting…');
         });
 
         CurlingNetwork.onSocketReopened(({ inGame }) => {
@@ -5274,7 +5232,15 @@
         CurlingNetwork.onReconnectFailed(({ reason } = {}) => {
             console.log('[GAME] onReconnectFailed reason=' + reason);
             ConnStatus.ok();
-            const wasOnline = gameState.onlineMode;
+            clearPendingGame();
+            const gone = reason === 'not_found' ? 'That game has ended.' : 'Could not open that game.';
+            if (!gameState.onlineMode) {
+                // Picked from a list; whatever was on screen stays as it was
+                if (lobbyPanelOpen('lobby-opening-panel')) showWelcome();
+                CurlingNetwork.sendGetMyGames();
+                showLobbyToast(gone);
+                return;
+            }
             gameState.onlineMode = false;
             gameState.myTeam = null;
             gameState.roomCode = null;
@@ -5286,15 +5252,8 @@
             document.getElementById('chat-btn').style.display = 'none';
             document.getElementById('sync-btn').style.display = 'none';
             updateModeUI();
-            if (wasOnline && localStorage.getItem('curling_token')) {
-                // Signed in → back to the lobby (game may be finished / not ours)
-                showLobbyScreen();
-                showLobbyPanel('lobby-my-games-panel');
-                CurlingNetwork.sendGetMyGames();
-                if (reason === 'not_found') showLobbyToast('That game has ended.');
-            } else {
-                showWelcome();
-            }
+            showWelcome();
+            if (isSignedIn()) showLobbyToast(gone);
         });
 
         // Another tab/device took this seat
@@ -5335,11 +5294,7 @@
         CurlingNetwork.onFriendsList(({ friends }) => {
             friendsList = friends || [];
             renderFriendsList(friendsList);
-            // v126d: Re-render friend picker if it's open (fixes empty on first open)
-            const pickerOverlay = document.getElementById('friend-picker-overlay');
-            if (pickerOverlay && pickerOverlay.style.display !== 'none' && _friendPickerGameCode) {
-                renderFriendPicker(friendsList, _friendPickerGameCode);
-            }
+            renderPlayFriendList();
         });
 
         CurlingNetwork.onPendingRequests(({ incoming, outgoing }) => {
@@ -5394,28 +5349,28 @@
         });
 
         CurlingNetwork.onGameInviteSent(({ toUsername }) => {
-            showLobbyToast('Invite sent to ' + toUsername + '!');
+            if (lobbyPanelOpen('play-friend-panel') || lobbyPanelOpen('lobby-friends-panel')) showWelcome();
+            showLobbyToast('Invite sent to ' + toUsername + '. It starts when they tap Play.', 5000);
         });
 
         CurlingNetwork.onGameInviteReceived(({ inviteId, fromUsername, fromRank, gameCode }) => {
             // v127b: For async game invites, refresh My Games instead of popup
             if (gameCode) {
                 CurlingNetwork.sendGetMyGames();
-                showLobbyToast(fromUsername + ' invited you to a game!');
+                if (!homeOpen) showLobbyToast(fromUsername + ' invited you to a game!', 5000);
                 return;
             }
             showGameInvite(inviteId, fromUsername, fromRank, gameCode);
         });
 
         CurlingNetwork.onGameInviteError(({ error }) => {
-            const errEl = document.getElementById('friend-add-error');
-            errEl.textContent = error;
-            errEl.style.display = 'block';
-            setTimeout(() => { errEl.style.display = 'none'; }, 4000);
+            showLobbyToast(error);
+            CurlingNetwork.sendGetMyGames();
         });
 
-        CurlingNetwork.onGameInviteDenied(({ toUsername }) => {
-            // Opponent denied invite — could notify
+        CurlingNetwork.onGameInviteDenied(({ byUsername }) => {
+            showLobbyToast((byUsername || 'Your friend') + ' can\u2019t play right now.', 5000);
+            CurlingNetwork.sendGetMyGames();
         });
 
         CurlingNetwork.onGameInviteCancelled(() => {
@@ -5429,7 +5384,8 @@
 
         // v127b: Notify creator when their invite is accepted
         CurlingNetwork.onInviteAccepted(({ username, gameCode }) => {
-            showLobbyToast((username || 'Your opponent') + ' accepted your invite!');
+            const here = gameState.onlineMode && gameState.roomCode === gameCode;
+            showLobbyToast((username || 'Your opponent') + ' joined your game' + (here ? '!' : '. It\u2019s your turn there.'), 5000);
             CurlingNetwork.sendGetMyGames();
         });
 
@@ -5444,11 +5400,6 @@
                     const name = gameState.opponentInfo ? gameState.opponentInfo.username : 'Opponent';
                     showGameToast(online ? name + ' is back' : name + ' stepped away — we’ll notify them when it’s their turn', online ? 2500 : 4500);
                 }
-            }
-            // Refresh My Games list if lobby is visible
-            const myGamesPanel = document.getElementById('lobby-my-games-panel');
-            if (myGamesPanel && myGamesPanel.style.display !== 'none') {
-                CurlingNetwork.sendGetMyGames();
             }
         });
 
@@ -5470,24 +5421,17 @@
         // ---- ASYNC MULTIPLAYER (v123) ----
         CurlingNetwork.onMyGames(({ games }) => {
             myGamesList = games || [];
-            renderMyGames(myGamesList);
+            // Kept so the next visit opens with the list in place
+            try { localStorage.setItem('curling_my_games', JSON.stringify(myGamesList)); } catch (_) { }
+            renderHomeGames();
             renderGameSwitcher();
-            // v127b: Badge counts my-turn games + pending invites
-            const turnCount = (games || []).filter(g => g.isMyTurn && !g.isWaiting).length;
-            const inviteCount = (games || []).filter(g => g.isPendingInvite).length;
-            const totalBadge = turnCount + inviteCount;
-            localStorage.setItem('curling_my_turn_count', totalBadge);
-            updateWelcomeBadge(totalBadge);
+            updateAppBadge(myGamesList.filter(g => g.isMyTurn || g.isPendingInvite).length);
         });
 
         CurlingNetwork.onAsyncGameCreated(({ code }) => {
-            // Show the code for sharing
-            document.getElementById('async-game-code').style.display = 'block';
-            document.getElementById('async-code-text').textContent = code;
-            document.getElementById('create-async-confirm').style.display = 'none';
-            // v124: Show invite friend button
-            const invBtn = document.getElementById('async-invite-friend-btn');
-            if (invBtn) { invBtn.style.display = 'inline-block'; invBtn.dataset.gameCode = code; }
+            const then = onGameCreated.shift();
+            if (then) then(code);
+            CurlingNetwork.sendGetMyGames();
         });
 
         CurlingNetwork.onGameLeft(() => {
@@ -5500,12 +5444,9 @@
             CurlingNetwork.sendGetMyGames();
         });
 
-        CurlingNetwork.onOpponentForfeited(({ username }) => {
-            // Opponent forfeited — show alert and return to lobby
-            alert(username + ' forfeited. You win!');
-            showLobbyScreen();
-            showLobbyPanel('lobby-my-games-panel');
-            CurlingNetwork.sendGetMyGames();
+        CurlingNetwork.onOpponentForfeited(({ username, gameCode }) => {
+            if (gameState.onlineMode && (!gameCode || gameCode === gameState.roomCode)) returnToMyGames();
+            showLobbyToast(username + ' forfeited. You win!', 6000);
         });
 
         // ---- CHAT ----
@@ -5518,52 +5459,25 @@
             localStorage.setItem('curling_token', token);
             localStorage.setItem('curling_username', username);
             localStorage.setItem('curling_has_account', '1');
-            document.getElementById('user-info-bar').style.display = 'flex';
-            document.getElementById('logged-in-as').textContent = username;
+            signedInNow = true;
+            updateHomeAccount();
             // Show rank badge
             if (rank) {
                 updateRankBadge(rank);
             }
-            // Only show lobby UI if we're NOT in an active game.
-            // During reconnect, token_login triggers auth_success — we must
-            // NOT overwrite the game screen with the lobby menu.
-            // v126b: Also show lobby if auth panel is visible (user just logged in from lobby)
-            const authPanelVisible = document.getElementById('auth-panel').style.display !== 'none';
-            if (!gameState.onlineMode || gameState.phase === 'gameover' || authPanelVisible) {
-                document.getElementById('auth-panel').style.display = 'none';
-                // If there's a pending join code (from share link), auto-join now
-                if (_pendingJoinCode) {
-                    executePendingJoin();
-                } else if (_pendingResumeCode) {
-                    // v129b: Deep-link from push notification — auto-resume game
-                    const code = _pendingResumeCode;
-                    _pendingResumeCode = null;
-                    CurlingNetwork.sendResumeGame(code);
-                } else {
-                    showLobbyPanel('lobby-menu');
-                }
-            }
+            const next = afterSignIn;
+            afterSignIn = null;
+            if (_pendingJoinCode || _pendingResumeCode) openPendingGame();
+            else if (next) next();
+            else if (lobbyPanelOpen('auth-panel')) showWelcome();
             CurlingNetwork.sendGetProfile();
             // v130: Subscribe silently if already allowed; otherwise show the
             // "Turn alerts" button (iOS only allows the prompt from a tap)
             PushSetup.init();
             updateModeUI();
-            // Show friends, leaderboard, history, and best shots buttons for logged-in users
-            document.getElementById('lobby-friends').style.display = 'block';
-            document.getElementById('lobby-leaderboard').style.display = 'block';
-            document.getElementById('lobby-history').style.display = 'block';
-            document.getElementById('lobby-best-shots').style.display = 'block';
-            document.getElementById('lobby-my-games').style.display = 'block';
-            // v126: Fetch My Games immediately so badge shows turn count on lobby
             CurlingNetwork.sendGetMyGames();
-            // v126d: Pre-fetch friends list so invite picker is ready
             CurlingNetwork.getFriendsList();
-            // v126d: If async game was pending resume (WS was dead), send now
-            if (gameState._pendingAsyncResume) {
-                console.log('[AUTH] Deferred async resume — sending resume_game for ' + gameState._pendingAsyncResume);
-                CurlingNetwork.sendResumeGame(gameState._pendingAsyncResume);
-                gameState._pendingAsyncResume = null;
-            }
+            CurlingNetwork.getPendingRequests();
         });
 
         CurlingNetwork.onVapidKey(({ key }) => {
@@ -5572,12 +5486,11 @@
 
         // Something in a game or invite failed. The player stays signed in.
         CurlingNetwork.onGameError(({ error }) => {
-            showLobbyToast(error);
-            CurlingNetwork.sendGetMyGames();
-            if (document.getElementById('lobby-join-panel').style.display !== 'none') {
-                document.getElementById('join-error').textContent = error;
-                document.getElementById('join-error').style.display = 'block';
-            }
+            onGameCreated.length = 0;
+            document.getElementById('invite-link-btn').disabled = false;
+            if (lobbyPanelOpen('lobby-opening-panel')) { clearPendingGame(); showWelcome(); }
+            else CurlingNetwork.sendGetMyGames();
+            showLobbyToast(error, 5000);
         });
 
         CurlingNetwork.onAuthError(({ error }) => {
@@ -5599,22 +5512,23 @@
             localStorage.removeItem('curling_token');
             localStorage.removeItem('curling_username');
             localStorage.removeItem('curling_country');
-            document.getElementById('user-info-bar').style.display = 'none';
-            // Only show login form if NOT in an active game.
-            // During reconnect, token_login may fail (server restarted) but
-            // the game reconnect itself already succeeded — don't nuke the game.
-            if (!gameState.onlineMode || gameState.phase === 'gameover') {
-                document.getElementById('auth-panel').style.display = 'flex';
-                document.getElementById('lobby-menu').style.display = 'none';
-                const errEl = document.getElementById('auth-error');
-                errEl.textContent = error === 'Session expired' ? 'Session expired — please log in again.'
-                    : error === 'Not logged in' ? 'Log in or sign up to play online.' : error;
-                errEl.style.display = 'block';
-                // Show invite banner if there's a pending join (token expired for share link user)
-                if (_pendingJoinCode) {
-                    document.getElementById('join-invite-banner').style.display = 'block';
-                }
+            localStorage.removeItem('curling_my_games');
+            myGamesList = [];
+            signedInNow = false;
+            updateHomeAccount();
+            renderHomeGames();
+            if (gameState.onlineMode) return; // the game itself rejoined; keep playing
+            const message = error === 'Session expired' ? 'Please log in again.'
+                : error === 'Not logged in' ? 'Log in or sign up to play online.' : error;
+            if (document.getElementById('lobby-screen').style.display === 'none') {
+                if (homeOpen) showLobbyToast(message);
+                return;
             }
+            if (!lobbyPanelOpen('auth-panel')) showAuthPanel();
+            const errEl = document.getElementById('auth-error');
+            errEl.textContent = message;
+            errEl.style.display = 'block';
+            if (_pendingJoinCode) document.getElementById('join-invite-banner').style.display = 'block';
         });
 
         CurlingNetwork.onProfileData(({ profile }) => {
@@ -5669,7 +5583,7 @@
                 client_id: clientId,
                 callback: (response) => {
                     _googleCredential = response.credential;
-                    CurlingNetwork.sendGoogleLogin(response.credential);
+                    sendWhenOnline(() => CurlingNetwork.sendGoogleLogin(response.credential));
                 },
             });
             google.accounts.id.renderButton(
@@ -5698,45 +5612,15 @@
 
     // Online mode button
     document.getElementById('mode-online').addEventListener('click', () => {
-        document.getElementById('mode-online').classList.add('active');
-        document.getElementById('mode-1p').classList.remove('active');
-        document.getElementById('mode-2p').classList.remove('active');
-        document.getElementById('difficulty-selector').classList.add('hidden');
-        document.getElementById('ends-selector-local').classList.add('hidden');
         settingsDropdown.classList.remove('open');
         settingsToggle.classList.remove('active');
-
-        // Connect and show lobby
-        CurlingNetwork.connect(SERVER_URL).then(() => {
-            showLobbyScreen();
-            CurlingNetwork.sendGetGoogleClientId();
-
-            // Check for saved auth token
-            const savedToken = localStorage.getItem('curling_token');
-            const savedUsername = localStorage.getItem('curling_username');
-            if (savedToken) {
-                CurlingNetwork.sendTokenLogin(savedToken);
-                // Show user info bar optimistically
-                if (savedUsername) {
-                    document.getElementById('auth-panel').style.display = 'none';
-                    document.getElementById('user-info-bar').style.display = 'flex';
-                    document.getElementById('logged-in-as').textContent = savedUsername;
-                    showLobbyPanel('lobby-menu');
-                }
-            } else {
-                showAuthPanel();
-            }
-        }).catch((err) => {
-            console.error('[CONNECT] Failed to connect to server:', err);
-            document.getElementById('mode-online').classList.remove('active');
-            document.getElementById('mode-1p').classList.add('active');
-            document.getElementById('difficulty-selector').classList.remove('hidden');
-            alert('Could not connect to server. Please check your internet connection and try again.');
-        });
+        if (!gameState.onlineMode) showWelcome();
     });
 
     // Lobby button handlers
-    document.getElementById('lobby-join').addEventListener('click', () => {
+    const homeButton = (id, open) => document.getElementById(id).addEventListener('click', () => whenSignedIn(open));
+
+    homeButton('lobby-join', () => {
         showLobbyPanel('lobby-join-panel');
         document.getElementById('join-error').style.display = 'none';
         document.getElementById('room-code-input').value = '';
@@ -5760,28 +5644,31 @@
         }
     });
 
-    document.getElementById('lobby-queue').addEventListener('click', () => {
+    homeButton('lobby-queue', () => {
+        showLobbyPanel('lobby-queue-panel');
         CurlingNetwork.joinQueue();
     });
 
-    document.getElementById('lobby-back').addEventListener('click', () => {
-        CurlingNetwork.disconnect();
-        hideLobbyScreen();
-        document.getElementById('mode-online').classList.remove('active');
-        document.getElementById('mode-1p').classList.add('active');
-        document.getElementById('difficulty-selector').classList.remove('hidden');
-        document.getElementById('user-info-bar').style.display = 'none';
-        document.getElementById('auth-panel').style.display = 'none';
+    homeButton('home-play-friend', showPlayFriend);
+
+    document.getElementById('home-log-in').addEventListener('click', () => {
+        whenSignedIn(showWelcome);
+        document.getElementById('auth-login-tab').click();
+    });
+
+    document.getElementById('lobby-cancel-opening').addEventListener('click', () => {
+        clearPendingGame();
+        CurlingNetwork.forgetGame();
         showWelcome();
     });
 
     document.getElementById('lobby-cancel-join').addEventListener('click', () => {
-        showLobbyPanel('lobby-menu');
+        showWelcome();
     });
 
     document.getElementById('lobby-cancel-queue').addEventListener('click', () => {
         CurlingNetwork.leaveQueue();
-        showLobbyPanel('lobby-menu');
+        showWelcome();
     });
 
     document.getElementById('disconnect-leave').addEventListener('click', () => {
@@ -5821,135 +5708,77 @@
     // --------------------------------------------------------
     // FRIENDS & INVITE BUTTON HANDLERS
     // --------------------------------------------------------
-    document.getElementById('lobby-friends').addEventListener('click', () => {
+    homeButton('lobby-friends', () => {
         showLobbyPanel('lobby-friends-panel');
         CurlingNetwork.getFriendsList();
         CurlingNetwork.getPendingRequests();
     });
 
     document.getElementById('lobby-friends-back').addEventListener('click', () => {
-        showLobbyPanel('lobby-menu');
+        showWelcome();
     });
 
     // v117: Leaderboard button handlers
-    document.getElementById('lobby-leaderboard').addEventListener('click', () => {
+    homeButton('lobby-leaderboard', () => {
         showLobbyPanel('lobby-leaderboard-panel');
         CurlingNetwork.sendGetLeaderboard();
     });
 
     document.getElementById('lobby-leaderboard-back').addEventListener('click', () => {
-        showLobbyPanel('lobby-menu');
+        showWelcome();
     });
 
     // v118: Match History button handlers
-    document.getElementById('lobby-history').addEventListener('click', () => {
+    homeButton('lobby-history', () => {
         showLobbyPanel('lobby-history-panel');
         CurlingNetwork.sendGetGameHistory();
     });
 
     document.getElementById('lobby-history-back').addEventListener('click', () => {
-        showLobbyPanel('lobby-menu');
+        showWelcome();
     });
 
     // v120: Best Shots button handlers
-    document.getElementById('lobby-best-shots').addEventListener('click', () => {
+    homeButton('lobby-best-shots', () => {
         showLobbyPanel('lobby-best-shots-panel');
         CurlingNetwork.sendGetBestShots();
     });
 
     document.getElementById('lobby-best-shots-back').addEventListener('click', () => {
-        showLobbyPanel('lobby-menu');
+        showWelcome();
     });
 
-    // ---- MY GAMES (v123) ----
-    document.getElementById('lobby-my-games').addEventListener('click', () => {
-        showLobbyPanel('lobby-my-games-panel');
-        CurlingNetwork.sendGetMyGames();
-    });
-
-    document.getElementById('my-games-back').addEventListener('click', () => {
-        showLobbyPanel('lobby-menu');
-    });
-
-    document.getElementById('join-friend-game-btn').addEventListener('click', () => {
-        showLobbyPanel('join-async-panel');
-        document.getElementById('async-join-code-input').value = '';
-        document.getElementById('async-join-error').style.display = 'none';
-    });
-
-    document.getElementById('create-async-game-btn').addEventListener('click', () => {
-        showLobbyPanel('create-async-panel');
-        // Reset state
-        document.getElementById('async-game-code').style.display = 'none';
-        document.getElementById('async-share-msg').style.display = 'none';
-        document.getElementById('create-async-confirm').style.display = 'block';
-        // Wire up ends selector buttons
-        const btns = document.querySelectorAll('#async-ends-selector .ends-btn');
-        btns.forEach(b => {
-            b.classList.remove('active');
-            if (b.dataset.ends === '4') b.classList.add('active');
-        });
-    });
-
-    document.querySelectorAll('#async-ends-selector .ends-btn').forEach(btn => {
+    // ---- PLAY A FRIEND ----
+    document.querySelectorAll('#friend-ends-selector .ends-btn').forEach(btn => {
         btn.addEventListener('click', () => {
-            document.querySelectorAll('#async-ends-selector .ends-btn').forEach(b => b.classList.remove('active'));
-            btn.classList.add('active');
+            document.querySelectorAll('#friend-ends-selector .ends-btn').forEach(b => b.classList.toggle('active', b === btn));
+            // The game whose link was never sent has the old length
+            if (unsentCode) CurlingNetwork.sendCancelGame(unsentCode);
+            unsentCode = null;
         });
     });
 
-    document.getElementById('create-async-confirm').addEventListener('click', () => {
-        const activeBtn = document.querySelector('#async-ends-selector .ends-btn.active');
-        const ends = activeBtn ? parseInt(activeBtn.dataset.ends) : 4;
-        CurlingNetwork.sendCreateAsyncGame(ends);
+    document.getElementById('invite-link-btn').addEventListener('click', () => {
+        const btn = document.getElementById('invite-link-btn');
+        btn.disabled = true;
+        createGame(async (code) => {
+            const result = await shareGameLink(code);
+            btn.disabled = false;
+            if (result === 'cancelled') { unsentCode = code; return; }
+            if (result === 'shared') {
+                if (lobbyPanelOpen('play-friend-panel')) showWelcome();
+                showLobbyToast('The game starts when your friend opens the link.', 5000);
+                return;
+            }
+            showInviteLink(code, result === 'copied'
+                ? 'Link copied! Paste it to your friend. The game starts when they open it.'
+                : 'Copy this link and send it to your friend:');
+        });
     });
+    document.getElementById('invite-link-text').addEventListener('click', (e) => e.target.select());
 
-    document.getElementById('copy-async-code').addEventListener('click', () => {
-        const code = document.getElementById('async-code-text').textContent;
-        const shareText = `Join my Online Curling game! Code: ${code}\n${window.location.origin}?join=${code}`;
-        if (navigator.share) {
-            navigator.share({ title: 'Online Curling', text: shareText }).catch(() => {});
-        } else if (navigator.clipboard) {
-            navigator.clipboard.writeText(shareText).then(() => {
-                document.getElementById('async-share-msg').style.display = 'block';
-                setTimeout(() => { document.getElementById('async-share-msg').style.display = 'none'; }, 2000);
-            });
-        }
-    });
-
-    document.getElementById('create-async-back').addEventListener('click', () => {
-        showLobbyPanel('lobby-my-games-panel');
-        CurlingNetwork.sendGetMyGames();
-        // v124: Reset invite button state
-        const invBtn = document.getElementById('async-invite-friend-btn');
-        if (invBtn) invBtn.style.display = 'none';
-    });
-
-    // v124: Invite a Friend button in create-async panel
-    document.getElementById('async-invite-friend-btn').addEventListener('click', () => {
-        const code = document.getElementById('async-invite-friend-btn').dataset.gameCode;
-        if (code) openFriendPicker(code);
-    });
-
-    // v124: Friend picker close button
-    document.getElementById('friend-picker-close-btn').addEventListener('click', closeFriendPicker);
-
-    // Join async game panel (accessible via URL parameter ?join=CODE)
-    document.getElementById('async-join-submit').addEventListener('click', () => {
-        const code = document.getElementById('async-join-code-input').value.trim().toUpperCase();
-        if (!code || code.length < 4) {
-            document.getElementById('async-join-error').textContent = 'Enter a valid code';
-            document.getElementById('async-join-error').style.display = 'block';
-            return;
-        }
-        document.getElementById('async-join-error').style.display = 'none';
-        CurlingNetwork.sendJoinAsyncGame(code);
-    });
-
-    document.getElementById('async-join-back').addEventListener('click', () => {
-        showLobbyPanel('lobby-my-games-panel');
-        CurlingNetwork.sendGetMyGames();
-    });
+    document.getElementById('find-player-btn').addEventListener('click', () => document.getElementById('lobby-friends').click());
+    document.getElementById('play-friend-back').addEventListener('click', () => showWelcome());
 
     document.getElementById('friend-search-btn').addEventListener('click', () => {
         const query = document.getElementById('friend-username-input').value.trim();
@@ -5987,9 +5816,17 @@
                 badge.style.color = user.rank.color === '#ffd54f' || user.rank.color === '#e0e0e0' ? '#333' : '#fff';
                 item.appendChild(badge);
             }
+            const playBtn = document.createElement('button');
+            playBtn.className = 'friend-invite-btn';
+            playBtn.textContent = 'Invite';
+            playBtn.addEventListener('click', () => {
+                playBtn.disabled = true;
+                inviteFriend(user.id);
+            });
+            item.appendChild(playBtn);
             const addBtn = document.createElement('button');
             addBtn.className = 'lobby-btn search-add-btn';
-            addBtn.textContent = 'Add';
+            addBtn.textContent = 'Add friend';
             addBtn.addEventListener('click', () => {
                 document.getElementById('friend-add-error').style.display = 'none';
                 document.getElementById('friend-add-success').style.display = 'none';
@@ -6024,9 +5861,7 @@
     // --------------------------------------------------------
     // First time here (or here from an invite)? Open on Sign up.
     function showAuthPanel() {
-        document.getElementById('auth-panel').style.display = 'flex';
-        document.getElementById('user-info-bar').style.display = 'none';
-        document.getElementById('lobby-menu').style.display = 'none';
+        showLobbyPanel('auth-panel');
         const tab = localStorage.getItem('curling_has_account') ? 'auth-login-tab' : 'auth-register-tab';
         document.getElementById(tab).click();
     }
@@ -6056,7 +5891,7 @@
             return;
         }
         document.getElementById('auth-error').style.display = 'none';
-        CurlingNetwork.sendLogin(username, password);
+        sendWhenOnline(() => CurlingNetwork.sendLogin(username, password));
     });
 
     document.getElementById('auth-password').addEventListener('keydown', (e) => {
@@ -6082,7 +5917,7 @@
             return;
         }
         document.getElementById('auth-error').style.display = 'none';
-        CurlingNetwork.sendRegister(username, password, country, securityQuestion, securityAnswer, firstName, lastName);
+        sendWhenOnline(() => CurlingNetwork.sendRegister(username, password, country, securityQuestion, securityAnswer, firstName, lastName));
     });
 
     for (const id of ['reg-password', 'reg-security-answer']) {
@@ -6105,7 +5940,7 @@
             return;
         }
         document.getElementById('auth-error').style.display = 'none';
-        CurlingNetwork.sendGoogleRegister(_googleCredential, username, country);
+        sendWhenOnline(() => CurlingNetwork.sendGoogleRegister(_googleCredential, username, country));
     });
 
     document.getElementById('google-username').addEventListener('keydown', (e) => {
@@ -6113,8 +5948,10 @@
     });
 
     document.getElementById('auth-skip').addEventListener('click', () => {
-        // v136: online needs an account, so this just goes back
-        document.getElementById('lobby-back').click();
+        // Online needs an account, so this just goes back
+        afterSignIn = null;
+        clearPendingGame();
+        showWelcome();
     });
 
     // ---- PASSWORD RECOVERY ----
@@ -6153,7 +5990,7 @@
             return;
         }
         document.getElementById('auth-error').style.display = 'none';
-        CurlingNetwork.sendGetSecurityQuestion(recoveryUsername);
+        sendWhenOnline(() => CurlingNetwork.sendGetSecurityQuestion(recoveryUsername));
     });
 
     document.getElementById('recovery-username').addEventListener('keydown', (e) => {
@@ -6174,7 +6011,7 @@
             return;
         }
         document.getElementById('auth-error').style.display = 'none';
-        CurlingNetwork.sendResetPassword(recoveryUsername, answer, newPassword);
+        sendWhenOnline(() => CurlingNetwork.sendResetPassword(recoveryUsername, answer, newPassword));
     });
 
     document.getElementById('recovery-new-password').addEventListener('keydown', (e) => {
@@ -6185,34 +6022,34 @@
         localStorage.removeItem('curling_token');
         localStorage.removeItem('curling_username');
         localStorage.removeItem('curling_country');
-        localStorage.removeItem('curling_my_turn_count');
-        updateWelcomeBadge(0);
-        document.getElementById('user-info-bar').style.display = 'none';
-        document.getElementById('auth-panel').style.display = 'flex';
-        document.getElementById('lobby-menu').style.display = 'none';
+        localStorage.removeItem('curling_my_games');
+        CurlingNetwork.disconnect();
+        signedInNow = false;
+        unsentCode = null;
+        myGamesList = [];
         document.getElementById('user-record').textContent = '';
         document.getElementById('user-rank-badge').style.display = 'none';
         document.getElementById('user-rating').textContent = '';
-        document.getElementById('lobby-friends').style.display = 'none';
-        document.getElementById('lobby-leaderboard').style.display = 'none';
-        document.getElementById('lobby-history').style.display = 'none';
-        document.getElementById('lobby-best-shots').style.display = 'none';
-        document.getElementById('lobby-my-games').style.display = 'none';
         document.getElementById('google-username-form').style.display = 'none';
         _googleCredential = null;
         friendsList = [];
         pendingRequests = { incoming: [], outgoing: [] };
+        updateFriendsBadge(0);
+        updateAppBadge(0);
+        showWelcome();
     });
 
     // Register online handlers immediately
     setupOnlineHandlers();
 
     // --------------------------------------------------------
-    // WELCOME SCREEN
+    // HOME SCREEN
     // --------------------------------------------------------
     let welcomeHideTimer = null;
+    let homeOpen = true;
 
     function dismissWelcome() {
+        homeOpen = false;
         const el = document.getElementById('welcome-screen');
         el.style.opacity = '0';
         el.style.transition = 'opacity 0.25s';
@@ -6220,20 +6057,31 @@
         welcomeHideTimer = setTimeout(() => { el.style.display = 'none'; }, 250);
     }
 
-    // v132: The welcome screen can come back (Menu button)
+    // v138: Home. Every "Back" and "Menu" leads here. Signed-in players stay
+    // connected, so games and invites show up as they happen.
     function showWelcome() {
+        homeOpen = true;
+        hideLobbyScreen();
         clearTimeout(welcomeHideTimer);
         const el = document.getElementById('welcome-screen');
         el.style.display = '';
         el.style.opacity = '1';
+        refreshHome();
+    }
+
+    function refreshHome() {
         describeLocalGames();
+        updateHomeAccount();
+        renderHomeGames();
+        if (!isSignedIn()) return;
+        if (signedInNow && CurlingNetwork.isConnected()) CurlingNetwork.sendGetMyGames();
+        else goOnline().catch(() => { /* network.js keeps trying */ });
     }
 
     function describeLocalGames() {
-        document.getElementById('welcome-1p-desc').textContent = LocalGame.describe('1p', 'Play vs AI');
-        document.getElementById('welcome-2p-desc').textContent = LocalGame.describe('2p', 'Pass & Play');
+        document.getElementById('welcome-1p-desc').textContent = LocalGame.describe('1p', 'Practice');
+        document.getElementById('welcome-2p-desc').textContent = LocalGame.describe('2p', 'Share one screen');
     }
-    describeLocalGames();
 
     document.getElementById('welcome-1p').addEventListener('click', () => {
         dismissWelcome();
@@ -6245,154 +6093,30 @@
         document.getElementById('mode-2p').click();
     });
 
-    document.getElementById('welcome-online').addEventListener('click', () => {
-        dismissWelcome();
-        document.getElementById('mode-online').click();
-    });
-
     // --------------------------------------------------------
-    // URL AUTO-JOIN (?join=XXXX)
+    // GAMES OPENED FROM OUTSIDE
+    // ?join=CODE  a friend's link, or an invite alert
+    // ?game=CODE  an alert about a game already under way
+    // Signed out, the player signs up or logs in first and then lands in it.
     // --------------------------------------------------------
-    // When a friend opens a share link, we store the join code and give them
-    // a chance to log in or sign up. Once they do,
-    // we auto-join the room. If they already have a saved token, it joins
-    // immediately after token login succeeds.
     let _pendingJoinCode = null;
-    let _pendingResumeCode = null; // v129: Deep-link from push notification
+    let _pendingResumeCode = null;
     let _googleCredential = null;
 
-    function executePendingJoin() {
-        if (!_pendingJoinCode) return;
-        const code = _pendingJoinCode.toUpperCase();
-        _pendingJoinCode = null;
-
-        // v115h: If we're already in this room (creator clicking their own link),
-        // reconnect instead of trying to join as a second player
-        const activeSession = CurlingNetwork.getActiveSession();
-        if (activeSession && activeSession.roomCode && activeSession.roomCode.toUpperCase() === code) {
-            console.log('[INVITE] Already in room ' + code + ' — reconnecting instead of joining');
-            document.getElementById('join-invite-banner').style.display = 'none';
-            CurlingNetwork.sendReconnect(activeSession.roomCode, activeSession.myTeam, activeSession.seatToken);
-            return;
-        }
-
-        // Hide the invite banner now that we're joining
-        document.getElementById('join-invite-banner').style.display = 'none';
-        document.getElementById('join-error').style.display = 'none';
-        CurlingNetwork.joinRoom(code);
-        // Show a brief "joining..." state so they know something is happening
-        showLobbyPanel('lobby-join-panel');
-        document.getElementById('room-code-input').value = code;
-    }
-
-    (function checkAutoJoin() {
+    (function openFromLink() {
         const params = new URLSearchParams(window.location.search);
-        const joinCode = params.get('join');
-        if (!joinCode || joinCode.length !== 4) return;
-
-        // Clean the URL so refresh doesn't re-join
-        history.replaceState({}, '', window.location.pathname);
-
-        // Store the code — it will be used after auth
-        _pendingJoinCode = joinCode.toUpperCase();
-
-        // Dismiss welcome screen if present
-        dismissWelcome();
-
-        // Switch UI to online mode
-        document.getElementById('mode-online').classList.add('active');
-        document.getElementById('mode-1p').classList.remove('active');
-        document.getElementById('mode-2p').classList.remove('active');
-        document.getElementById('difficulty-selector').classList.add('hidden');
-        document.getElementById('ends-selector-local').classList.add('hidden');
-
-        // Connect to server
-        CurlingNetwork.connect(SERVER_URL).then(() => {
-            showLobbyScreen();
-            CurlingNetwork.sendGetGoogleClientId();
-
-            // Check if user is already logged in (saved token)
-            const savedToken = localStorage.getItem('curling_token');
-            const savedUsername = localStorage.getItem('curling_username');
-            if (savedToken) {
-                // Already logged in — send token login, auto-join will happen
-                // in onAuthSuccess when it detects _pendingJoinCode
-                CurlingNetwork.sendTokenLogin(savedToken);
-                if (savedUsername) {
-                    document.getElementById('auth-panel').style.display = 'none';
-                    document.getElementById('user-info-bar').style.display = 'flex';
-                    document.getElementById('logged-in-as').textContent = savedUsername;
-                }
-                // Show a waiting state while token login processes
-                showLobbyPanel('lobby-join-panel');
-                document.getElementById('room-code-input').value = joinCode.toUpperCase();
-                document.getElementById('join-error').style.display = 'none';
-            } else {
-                // Not logged in — a quick sign-up, then straight into the game
-                showAuthPanel();
-                document.getElementById('auth-error').style.display = 'none';
-                // Show the invite banner so they know why they're here
-                document.getElementById('join-invite-banner').style.display = 'block';
-            }
-        }).catch(() => {
-            _pendingJoinCode = null;
-            alert('Could not connect to server. Please try again.');
-        });
-    })();
-
-    // --------------------------------------------------------
-    // v129b: AUTO-RESUME FROM PUSH NOTIFICATION DEEP-LINK (?game=CODE)
-    // --------------------------------------------------------
-    (function checkAutoResume() {
-        const params = new URLSearchParams(window.location.search);
-        const gameCode = params.get('game');
-        if (!gameCode) return;
-
-        // Clean the URL so refresh doesn't re-resume
-        history.replaceState({}, '', window.location.pathname);
-
-        _pendingResumeCode = gameCode.toUpperCase();
-
-        // Dismiss welcome screen and switch to online mode
-        dismissWelcome();
-        document.getElementById('mode-online').classList.add('active');
-        document.getElementById('mode-1p').classList.remove('active');
-        document.getElementById('mode-2p').classList.remove('active');
-        document.getElementById('difficulty-selector').classList.add('hidden');
-        document.getElementById('ends-selector-local').classList.add('hidden');
-
-        // Connect to server
-        CurlingNetwork.connect(SERVER_URL).then(() => {
-            showLobbyScreen();
-            CurlingNetwork.sendGetGoogleClientId();
-
-            const savedToken = localStorage.getItem('curling_token');
-            const savedUsername = localStorage.getItem('curling_username');
-            if (savedToken) {
-                // Token login will trigger onAuthSuccess → auto-resume via _pendingResumeCode
-                CurlingNetwork.sendTokenLogin(savedToken);
-                if (savedUsername) {
-                    document.getElementById('auth-panel').style.display = 'none';
-                    document.getElementById('user-info-bar').style.display = 'flex';
-                    document.getElementById('logged-in-as').textContent = savedUsername;
-                }
-                showLobbyPanel('lobby-menu');
-            } else {
-                // Not logged in — show auth panel; after login, onAuthSuccess handles resume
-                showAuthPanel();
-            }
-        }).catch(() => {
-            _pendingResumeCode = null;
-            alert('Could not connect to server. Please try again.');
-        });
+        const join = params.get('join');
+        const code = join || params.get('game');
+        if (!code) return;
+        history.replaceState({}, '', window.location.pathname); // a refresh must not repeat it
+        if (/^[a-z0-9]{4}$/i.test(code)) openFromAlert(code.toUpperCase(), !!join);
     })();
 
     // --------------------------------------------------------
     // AUTO-REJOIN ACTIVE GAME (page refresh / back swipe recovery)
     // --------------------------------------------------------
     (function checkActiveGameSession() {
-        // v115h: Skip if invite link auto-join is pending (URL already cleaned by checkAutoJoin)
-        if (_pendingJoinCode || _pendingResumeCode) return;
+        if (_pendingJoinCode || _pendingResumeCode) return; // opening another game right now
 
         const session = CurlingNetwork.getActiveSession();
         if (!session || !session.roomCode) return;
@@ -6402,8 +6126,8 @@
         // DON'T dismiss the welcome screen yet — wait until reconnect succeeds.
         // If reconnect fails, the player will see the normal welcome screen.
         // Just hide it temporarily so the game canvas is visible during reconnect.
-        const welcomeEl = document.getElementById('welcome-screen');
-        if (welcomeEl) welcomeEl.style.display = 'none';
+        homeOpen = false;
+        document.getElementById('welcome-screen').style.display = 'none';
 
         // Switch UI to online mode and set gameState EARLY so the reconnect
         // handler and isMyTurn() work correctly before onReconnected fires
@@ -6430,10 +6154,16 @@
             console.log('[REJOIN] Connection failed — clearing session');
             CurlingNetwork.clearActiveSession();
             gameState.onlineMode = false;
-            // Show welcome screen back since reconnect failed
-            if (welcomeEl) { welcomeEl.style.display = ''; }
+            showWelcome();
         });
     })();
+
+    // Neither a link nor a game to get back to: start at home, with the games
+    // as they were last seen until the server answers
+    if (homeOpen) {
+        try { myGamesList = JSON.parse(localStorage.getItem('curling_my_games')) || []; } catch (_) { }
+        refreshHome();
+    }
 
     // --------------------------------------------------------
     // INIT

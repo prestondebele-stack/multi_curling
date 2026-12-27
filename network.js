@@ -646,6 +646,12 @@ const CurlingNetwork = (() => {
             const thisWs = newWs;
 
             newWs.onopen = () => {
+                if (intentionalClose || (ws && ws.readyState === WebSocket.OPEN)) {
+                    // Hung up, or connected another way, while this one was opening
+                    isReconnecting = false;
+                    newWs.close();
+                    return;
+                }
                 ws = newWs;
                 ws.onmessage = (ev) => { if (thisWs === ws) handleMessage(ev); };
                 ws.onclose = (ev) => { if (thisWs === ws || !ws) handleClose(ev); };
@@ -758,14 +764,17 @@ const CurlingNetwork = (() => {
     });
 
     // Public API
+    let connecting = null; // the connect() in progress, shared by everyone who asks
+
     return {
         connect(url) {
             serverUrl = url;
             intentionalClose = false;
             // Already connected (e.g. lobby → game) — don't open a second socket
             if (ws && ws.readyState === WebSocket.OPEN) return Promise.resolve();
+            if (connecting) return connecting;
 
-            return new Promise((resolve, reject) => {
+            connecting = new Promise((resolve, reject) => {
                 try {
                     ws = new WebSocket(url);
                 } catch (e) {
@@ -785,7 +794,8 @@ const CurlingNetwork = (() => {
                 ws.onerror = () => {
                     reject(new Error('WebSocket connection failed'));
                 };
-            });
+            }).finally(() => { connecting = null; });
+            return connecting;
         },
 
         disconnect() {
