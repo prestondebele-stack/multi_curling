@@ -83,18 +83,14 @@ const CurlingEngine = (() => {
     // weight and rotation, and turned to suit the aim.
     // --------------------------------------------------------
     const RUN_Y = 30.4;
-    const TURNS = [2.5, 4.5];           // rotations the bot uses: less curl, more curl
+    const TURNS = [4.5, 2.5];           // rotations the bot uses: less curl, more curl
     const DT = 1 / 120;
     const F = Phys.FRICTION, C = Phys.CURL, SW = Phys.SWEEPING;
 
     function frictionMu(v) {
         return F.muKinetic + (F.muStatic - F.muKinetic) * Math.exp(-v / F.velocityTransition);
     }
-    function curlAccel(omega, v, mu) {
-        const a = Math.abs(omega);
-        const eff = a < 2.5 ? a / 2.5 : a < 5 ? 1 : 5 / a;
-        return C.curlCoefficient * eff * mu * G * Math.min(1 / (0.15 + v * v), 1.5);
-    }
+    const curlAccel = (omega, v, mu) => C.accel(omega, v, mu * G);
 
     const runs = new Map(); // "weight|turns" -> { run, path, stop } for clockwise spin, aim 0
     function getRun(weight, turns) {
@@ -114,7 +110,7 @@ const CurlingEngine = (() => {
             const mu = frictionMu(v), d = mu * G * dt / v, c = curlAccel(w, v, mu) * dt / v;
             const nx = vx - vx * d + vy * c, ny = vy - vy * d - vx * c;
             vx = nx; vy = ny;
-            w -= w * 0.015 * dt;
+            w -= w * Phys.SPIN_DECAY * dt;
             x += vx * dt; y += vy * dt;
             if (!run && y >= RUN_Y) run = { x, y, vx, vy, w };
             const range = Math.hypot(x, y - START_Y);
@@ -152,7 +148,7 @@ const CurlingEngine = (() => {
     const N = 18;
     const X = new Float64Array(N), Y = new Float64Array(N), VX = new Float64Array(N), VY = new Float64Array(N), W = new Float64Array(N);
     const ON = new Uint8Array(N), MOV = new Uint8Array(N);
-    const D2 = 4 * R * R, D = 2 * R, REST = (1 + Phys.COLLISION.restitution) / 2;
+    const D2 = 4 * R * R, D = 2 * R, TOUCH = Phys.TOUCH, TOUCH2 = TOUCH * TOUCH;
 
     // Runs the working arrays until everything stops. `me` is the thrown stone.
     function settle(n, me, sweep) {
@@ -174,37 +170,24 @@ const CurlingEngine = (() => {
                 const d = Math.min(1, mu * G * DT / v);
                 const w = W[i];
                 let c = 0;
-                if (w > 0.05 || w < -0.05) c = curlAccel(w, v, mu) * cm * DT / v * (w > 0 ? 1 : -1);
+                if (w) c = curlAccel(w, v, mu) * cm * DT / v * (w > 0 ? 1 : -1);
                 VX[i] = vx - vx * d + vy * c;
                 VY[i] = vy - vy * d - vx * c;
-                W[i] = w - w * 0.015 * DT;
+                W[i] = w - w * Phys.SPIN_DECAY * DT;
                 X[i] += VX[i] * DT; Y[i] += VY[i] * DT;
             }
             if (!any) break;
-            for (let i = 0; i < n; i++) {
+            let contact = false;
+            for (let i = 0; i < n && !contact; i++) {
                 if (!ON[i] || !MOV[i]) continue;
                 for (let j = 0; j < n; j++) {
-                    if (j === i || !ON[j] || (MOV[j] && j < i)) continue;
+                    if (j === i || !ON[j]) continue;
                     const dx = X[j] - X[i], dy = Y[j] - Y[i];
-                    if (dy > D || dy < -D) continue;
-                    const d2 = dx * dx + dy * dy;
-                    if (d2 >= D2 || d2 < 1e-6) continue;
-                    const dist = Math.sqrt(d2), nx = dx / dist, ny = dy / dist;
-                    const rvx = VX[i] - VX[j], rvy = VY[i] - VY[j];
-                    const vn = rvx * nx + rvy * ny;
-                    if (vn <= 0) continue;
-                    const q = REST * vn;
-                    VX[i] -= q * nx; VY[i] -= q * ny;
-                    VX[j] += q * nx; VY[j] += q * ny;
-                    const vt = 0.15 * (rvx * -ny + rvy * nx) / R;
-                    W[i] += vt; W[j] -= vt;
-                    const sep = (D - dist) / 2 + 0.001;
-                    X[i] -= nx * sep; Y[i] -= ny * sep;
-                    X[j] += nx * sep; Y[j] += ny * sep;
-                    MOV[j] = 1;
-                    if (i === me || j === me) hit = true;
+                    if (dy > TOUCH || dy < -TOUCH || dx * dx + dy * dy >= TOUCH2) continue;
+                    if ((VX[i] - VX[j]) * dx + (VY[i] - VY[j]) * dy > 0) { contact = true; break; }
                 }
             }
+            if (contact && Phys.resolveContacts(n, X, Y, VX, VY, W, ON, MOV, DT) & (1 << me)) hit = true;
             for (let i = 0; i < n; i++) {
                 if (!MOV[i]) continue;
                 if ((Y[i] > BACK + R && VY[i] > 0) || X[i] > WALL || X[i] < -WALL || Y[i] < P.hack - 2) {

@@ -33,8 +33,8 @@ const GUEST_GRACE_MS = envMs('GUEST_GRACE_MS', 45000);     // guest games: show 
 const GUEST_LEAVE_MS = envMs('GUEST_LEAVE_MS', 300000);    // guest games: then end the room
 const EVICT_MS = envMs('EVICT_MS', 300000);                // persisted room: drop from memory
 const WATCHDOG_MS = envMs('WATCHDOG_MS', 2000);            // room watchdog tick
-const THROW_TIMEOUT_MS = envMs('THROW_TIMEOUT_MS', 30000); // force-settle a stuck simulation
-const SIM_STEPS_PER_TICK = envMs('SIM_STEPS_PER_TICK', 12); // tests speed up the simulation
+const THROW_TIMEOUT_MS = envMs('THROW_TIMEOUT_MS', 75000); // force-settle a stuck simulation (far longer than any throw)
+const SIM_SPEED = envMs('SIM_SPEED', CurlingPhysics.PLAY_SPEED); // tests speed it up
 const SERVER_EPOCH = Math.random().toString(36).slice(2, 10); // changes on every restart
 
 // Never let one bad message or timer take the whole server (and every game) down.
@@ -1015,7 +1015,11 @@ function runServerPhysics(room, throwParams, throwingTeam, callback) {
     let stepCount = 0;
     let syncAccumulator = 0;
     let finished = false;
-    const STEPS_PER_TICK = SIM_STEPS_PER_TICK; // v114: 3x speed (12 steps per 16ms = 720Hz effective)
+    // v137: paced by the clock so a slow timer can't slow the stone.
+    // After a stall it catches up gradually instead of jumping ahead.
+    const MAX_STEPS_PER_TICK = Math.ceil(0.1 / PHYSICS_DT * SIM_SPEED);
+    let lastTick = Date.now();
+    let owed = 0;
     const startedAt = Date.now();
 
     function checkOOB() {
@@ -1095,7 +1099,14 @@ function runServerPhysics(room, throwParams, throwingTeam, callback) {
             let anyMoving = false;
             const currentSweep = room.state.liveSweepLevel || 'none';
 
-            for (let i = 0; i < STEPS_PER_TICK; i++) {
+            const now = Date.now();
+            owed += Math.max(0, now - lastTick) / 1000 / PHYSICS_DT * SIM_SPEED;
+            lastTick = now;
+            const steps = Math.min(Math.floor(owed), MAX_STEPS_PER_TICK);
+            if (steps === 0) return;
+            owed -= steps;
+
+            for (let i = 0; i < steps; i++) {
                 anyMoving = CurlingPhysics.simulate(stones, PHYSICS_DT, currentSweep);
                 stepCount++;
                 room.state.simStepCount = stepCount; // v127: expose for sweep_change timeline

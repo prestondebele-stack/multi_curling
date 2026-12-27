@@ -20,7 +20,7 @@ const TIMERS = {
     EVICT_MS: 1200,
     WATCHDOG_MS: 100,
     HEARTBEAT_MS: 60000,
-    SIM_STEPS_PER_TICK: 60,
+    SIM_SPEED: 15,
 };
 
 let server;

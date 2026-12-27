@@ -57,9 +57,9 @@ function checkOutOfBounds() {
 }
 
 // Run multiple physics steps per tick to maintain 240Hz at ~60fps interval rate.
-// At simSpeed 3.0: need 3.0 / (1/240) * (1/60) = 12 steps per 16ms tick.
+// Real time is 4 steps per 16ms tick.
 function physicsTick() {
-    const STEPS_PER_TICK = 12; // 240Hz * simSpeed 3.0 / 60fps
+    const STEPS_PER_TICK = 4 * CurlingPhysics.PLAY_SPEED;
 
     for (let i = 0; i < STEPS_PER_TICK; i++) {
         const sweep = sweepLevel || 'none';
