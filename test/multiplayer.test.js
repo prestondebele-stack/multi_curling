@@ -11,7 +11,7 @@ const path = require('node:path');
 const WebSocket = require('ws');
 const CurlingPhysics = require('../physics.js');
 
-const PORT = 3900 + Math.floor(Math.random() * 90);
+const PORT = 20000 + Math.floor(Math.random() * 20000);
 const URL = `ws://127.0.0.1:${PORT}`;
 const TIMERS = {
     AWAY_NOTIFY_MS: 400,
@@ -458,5 +458,98 @@ test('get_state returns the authoritative snapshot; pong carries seq', async () 
     yellow.send({ type: 'ping' });
     const pong = await yellow.next('pong');
     assert.equal(pong.seq, res.seq);
+    red.close(); yellow.close();
+});
+
+// ---- v136: accounts, invites, nominating, messages ----
+async function newAsyncGame(owner) {
+    owner.send({ type: 'create_async_game', totalEnds: 4 });
+    return (await owner.next('async_game_created')).code;
+}
+
+test('accounts: username and password are enough; half a recovery question is refused', async () => {
+    const c = new Client('quick');
+    await c.open();
+    const username = `quick${Date.now() % 100000}`;
+    c.send({ type: 'register', username, password: 'pass1234', securityQuestion: 'q', securityAnswer: '' });
+    assert.match((await c.next('auth_error')).error, /recovery/);
+    c.send({ type: 'register', username, password: 'pass1234' });
+    assert.ok((await c.next('auth_success')).token);
+    c.send({ type: 'get_security_question', username });
+    assert.match((await c.next('auth_error')).error, /No security question/);
+    c.close();
+});
+
+test('accounts: an invite link needs a login, then goes straight into the game', async () => {
+    const owner = await newUser('own');
+    const code = await newAsyncGame(owner);
+    const friend = new Client('friend');
+    await friend.open();
+    for (const msg of [{ type: 'join_room', code }, { type: 'join_queue' }, { type: 'create_room' }]) {
+        friend.send(msg);
+        assert.equal((await friend.next('auth_error')).error, 'Not logged in');
+    }
+    friend.send({ type: 'register', username: `fr${Date.now() % 100000}`, password: 'pass1234' });
+    await friend.next('auth_success');
+    friend.send({ type: 'join_room', code });
+    const start = await friend.next('game_start');
+    assert.equal(start.roomCode, code);
+    assert.equal(start.yourTeam, 'yellow');
+
+    // A failed join is a game error, never a sign-out
+    const late = await newUser('late');
+    late.send({ type: 'join_async_game', code });
+    await late.next('game_error');
+    assert.ok(!late.has('auth_error'));
+    owner.close(); friend.close(); late.close();
+});
+
+test('nominate: either player, once per shot, credited to the thrower', async () => {
+    const { red, yellow } = await startMatch();
+    yellow.send({ type: 'submit_shot' });
+    assert.equal((await yellow.next('shot_submit_result')).error, 'No shot yet');
+    throwStone(red, { weight: 32, aim: 0.7 });
+    await yellow.next('throw_result');
+    // Data sent by the client is ignored: the server uses its own record
+    yellow.send({ type: 'submit_shot', throwParams: { aim: 99 }, throwerTeam: 'yellow' });
+    assert.ok((await yellow.next('shot_submit_result')).success);
+    red.send({ type: 'submit_shot' });
+    assert.ok((await red.next('shot_submit_result')).already);
+    red.send({ type: 'get_best_shots' });
+    const mine = (await red.next('best_shots')).shots.filter(s => s.username === red.username);
+    assert.equal(mine.length, 1);
+    assert.equal(mine[0].throwParams.aim, 0.7);
+    assert.equal(mine[0].throwerTeam, 'red');
+    red.close(); yellow.close();
+});
+
+test('nominate: the last shot of an end can still be replayed and nominated', async () => {
+    const { red, yellow } = await startMatch();
+    let r;
+    for (let i = 0; i < 16; i++) {
+        const c = i % 2 === 0 ? red : yellow;
+        throwStone(c, { weight: 0 });
+        r = await red.next('throw_result');
+        await yellow.next('throw_result');
+    }
+    assert.ok(r.endComplete);
+    red.send({ type: 'get_state' });
+    const { gameState } = await red.next('state');
+    assert.equal(gameState.lastThrowerTeam, 'yellow');
+    assert.ok(gameState.lastThrowParams && gameState.lastPreThrowStones);
+    red.send({ type: 'submit_shot' });
+    assert.ok((await red.next('shot_submit_result')).success);
+    red.close(); yellow.close();
+});
+
+test('messages: delivered in the game, and as a notification when the player is away', async () => {
+    const { red, yellow, code } = await startMatch();
+    red.send({ type: 'chat_message', text: 'Nice!' });
+    assert.equal((await yellow.next('chat_message')).text, 'Nice!');
+    assert.ok(!pushes.some(p => p.kind === 'chat' && p.gameCode === code));
+    yellow.send({ type: 'presence', visible: false });
+    await sleep(1100);
+    red.send({ type: 'chat_message', text: 'Good luck!' });
+    await waitUntil(() => pushes.some(p => p.kind === 'chat' && p.gameCode === code && p.body === 'Good luck!'), 3000, 'chat push');
     red.close(); yellow.close();
 });

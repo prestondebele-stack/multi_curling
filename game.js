@@ -53,7 +53,7 @@
             // Let flexbox handle the height — measure after layout
             // Use a percentage of viewport minus estimated UI height
             const uiHeight = uiPanel.offsetHeight || (window.innerHeight * 0.4);
-            canvas.height = window.innerHeight - uiHeight;
+            canvas.height = document.getElementById('game-container').clientHeight - uiHeight;
         } else if (isLandscapeMobile()) {
             // Landscape mobile: side panel at 260px
             canvas.width = window.innerWidth - 260;
@@ -133,7 +133,7 @@
         opponentInfo: null, // { username, rank: { name, color, rating } }
         lastOpponentShot: null,         // { aim, weight, spinDir, spinAmount }
         lastOpponentShotStones: null,   // snapshot of stone positions before the shot
-        _lastThrowData: null,           // full throw data for Best Shot submission
+        _nomination: '',                // this shot's nomination: '', 'sending', 'done'
         isReplaying: false,             // true during replay animation
         _nextTurnScheduled: false,      // guard: prevents double nextTurn() calls
         isAsync: false,                 // My Games (async) vs live game — UI only; server owns state
@@ -557,7 +557,7 @@
                     gameState._turnNotifiedKey = key;
                     TabNotify.notify();
                 }
-                if (gameState.lastOpponentShot) showReplayButton();
+                refreshShotTools();
             } else {
                 disableControlsForBot();
                 throwBtn.disabled = true;
@@ -682,9 +682,7 @@
         gameState.phase = 'aiming';
         updateUI();
         setupTurnControls();
-        const endSummaryOpen = document.getElementById('end-summary-overlay').style.display !== 'none';
-        if (gameState.lastOpponentShot && !endSummaryOpen && !opts.endComplete) showReplayButton();
-        else hideReplayButton();
+        refreshShotTools();
         return true;
     }
 
@@ -695,7 +693,9 @@
     function updateModeUI() {
         document.getElementById('exit-game-label').textContent =
             !gameState.onlineMode ? 'Menu' : gameState.persisted ? 'My Games' : 'Leave';
-        document.getElementById('settings-label').style.display = gameState.onlineMode ? 'none' : '';
+        document.body.classList.toggle('online-game', gameState.onlineMode);
+        document.getElementById('local-new-game').style.display = gameState.onlineMode ? 'none' : '';
+        refreshShotTools();
         renderGameSwitcher();
     }
 
@@ -932,10 +932,152 @@
         disableControlsForBot();
         document.getElementById('throw-btn').disabled = true;
         setTimeout(() => {
-            if (gameState.phase === 'aiming' && isBotTurn()) {
-                CurlingBot.takeTurn(window._curlingBridge);
-            }
+            if (gameState.phase !== 'aiming' || !isBotTurn()) return;
+            // Still winding up thoughts about a game we left? Ask again shortly
+            if (CurlingBot.isThinking()) triggerBotTurn();
+            else CurlingBot.takeTurn(window._curlingBridge);
         }, 600);
+    }
+
+    // If the bot should be playing but nothing is happening, start its turn again
+    let botIdleTime = 0;
+    function checkBotIdle(dt) {
+        const idle = isBotTurn() && gameState.phase === 'aiming' && !gameState.isReplaying && !CurlingBot.isThinking();
+        botIdleTime = idle ? botIdleTime + dt : 0;
+        if (botIdleTime > 4) {
+            botIdleTime = 0;
+            triggerBotTurn();
+        }
+    }
+
+    // ============================================================
+    // v136: LOCAL GAMES ARE SAVED
+    // The game against the computer and the Pass & Play game are saved on this
+    // device after every stone. Closing the app or playing online doesn't lose them.
+    // ============================================================
+    const LocalGame = (() => {
+        const KEY = 'curling_local_';
+        let mode = null; // '1p' or '2p' while that game is on the board
+        const isTeam = (t) => t === TEAMS.RED || t === TEAMS.YELLOW;
+        const isCount = (n) => Number.isInteger(n) && n >= 0;
+
+        function read(m) {
+            try {
+                const s = JSON.parse(localStorage.getItem(KEY + m));
+                const ok = s && s.v === 1 && isTeam(s.currentTeam) && isTeam(s.hammer) &&
+                    [s.redThrown, s.yellowThrown, s.currentEnd, s.totalEnds, s.redScore, s.yellowScore].every(isCount) &&
+                    Array.isArray(s.endScores) && Array.isArray(s.stones) &&
+                    s.stones.every(st => isTeam(st.team) && Number.isFinite(st.x) && Number.isFinite(st.y));
+                return ok ? s : null;
+            } catch (_) { return null; }
+        }
+
+        function clear() {
+            if (mode) try { localStorage.removeItem(KEY + mode); } catch (_) { }
+        }
+
+        const started = () => gameState.redThrown + gameState.yellowThrown > 0 || gameState.currentEnd > 1;
+
+        // Only called between stones, so the saved board is always at rest
+        function save() {
+            if (!mode || gameState.onlineMode || gameState.isReplaying) return;
+            if (gameState.phase === 'gameover' || !started()) return clear();
+            const { currentTeam, hammer, redThrown, yellowThrown, currentEnd, totalEnds, redScore, yellowScore, endScores } = gameState;
+            try {
+                localStorage.setItem(KEY + mode, JSON.stringify({
+                    v: 1, currentTeam, hammer, redThrown, yellowThrown, currentEnd, totalEnds, redScore, yellowScore, endScores,
+                    difficulty: CurlingBot.getDifficulty(),
+                    stones: gameState.stones.filter(s => s.active).map(s => ({ team: s.team, x: s.x, y: s.y, angle: s.angle })),
+                }));
+            } catch (_) { /* storage full or blocked: play on without saving */ }
+        }
+
+        // Finish any stone still moving, save, and let go of the board
+        function park() {
+            if (!mode || gameState.onlineMode) return;
+            if (gameState.isReplaying && gameState._replayRestore) gameState._replayRestore();
+            settleLocalThrow();
+            save();
+            mode = null;
+        }
+
+        // Put this mode's game on the board: the saved one, or a new one
+        function open(m) {
+            if (mode === m && !gameState.onlineMode) return;
+            park();
+            mode = m;
+            gameState.totalEnds = parseInt(document.querySelector('.ends-local-btn.active').dataset.ends);
+            document.getElementById('game-over-screen').style.display = 'none';
+            document.getElementById('end-summary-overlay').style.display = 'none';
+            const s = read(m);
+            resetGame();
+            if (!s) return;
+            const { currentTeam, hammer, redThrown, yellowThrown, currentEnd, totalEnds, redScore, yellowScore, endScores } = s;
+            Object.assign(gameState, { currentTeam, hammer, redThrown, yellowThrown, currentEnd, totalEnds, redScore, yellowScore, endScores });
+            gameState.stones = s.stones.map(st => {
+                const stone = createStone(st.team, st.x, st.y);
+                stone.angle = st.angle || 0;
+                return stone;
+            });
+            if (m === '1p') selectDifficulty(s.difficulty);
+            updateUI();
+            checkEndOfEndStuck(); // closed while an end was being scored
+        }
+
+        // Start over
+        function restart() {
+            clear();
+            gameState.totalEnds = parseInt(document.querySelector('.ends-local-btn.active').dataset.ends);
+            document.getElementById('game-over-screen').style.display = 'none';
+            resetGame();
+        }
+
+        function confirmRestart() {
+            if (!mode || !started() || gameState.phase === 'gameover') return true;
+            return confirm('Start a new game? The one you are playing will be lost.');
+        }
+
+        function describe(m, fallback) {
+            const s = read(m);
+            return s ? `Continue \u00B7 End ${s.currentEnd} \u00B7 ${s.redScore}\u2013${s.yellowScore}` : fallback;
+        }
+
+        return { open, park, save, clear, restart, confirmRestart, describe };
+    })();
+
+    function selectDifficulty(level) {
+        const btn = document.getElementById('diff-' + level);
+        if (!btn) return;
+        document.querySelectorAll('.diff-btn').forEach(b => b.classList.toggle('active', b === btn));
+        CurlingBot.setDifficulty(level);
+    }
+
+    // Jump a stone in motion to where it stops and move on to the next turn
+    function settleLocalThrow() {
+        if (gameState.onlineMode || gameState.isReplaying) return;
+        if (gameState.phase === 'delivering' || gameState.phase === 'settling') {
+            if (physicsWorker && gameState._workerActive) {
+                physicsWorker.postMessage({ type: 'stop' });
+                gameState._workerActive = false;
+            }
+            fastForwardPhysics();
+            checkFGZViolation();
+            gameState.phase = 'waitingNextTurn';
+            gameState.isSweeping = false;
+            document.getElementById('sweep-toggle-btn').style.display = 'none';
+            VIEW.followStone = false;
+            nextTurn();
+        } else if (gameState.phase === 'waitingNextTurn') {
+            nextTurn();
+        }
+    }
+
+    // Score the end after a short pause, unless the player has moved on by then
+    function scheduleEndEnd() {
+        const gs = gameState;
+        setTimeout(() => {
+            if (gameState === gs && !gs.onlineMode && gs.phase === 'scoring') endEnd();
+        }, 1500);
     }
 
     // --------------------------------------------------------
@@ -1262,10 +1404,6 @@
             gameState._replayRestore();
         }
 
-        // Hide replay/submit buttons when throwing
-        hideReplayButton();
-        hideSubmitShotButton();
-
         // v113: Online mode — send throw to server, server runs physics
         // Sweep is controlled by the NON-throwing player, not the thrower
         if (gameState.onlineMode) {
@@ -1392,6 +1530,7 @@
                 extraEndNotice = { timer: 2500 };
             } else {
                 gameState.phase = 'gameover';
+                LocalGame.clear();
                 showGameOver();
                 return;
             }
@@ -1406,7 +1545,6 @@
         }
 
         stopPhysicsWorker();
-        hideSubmitShotButton(); // v122b: clear submit button at end of end
         gameState.redThrown = 0;
         gameState.yellowThrown = 0;
         gameState.stones = [];
@@ -1415,10 +1553,13 @@
         gameState._nextTurnScheduled = false;
         gameState._opponentThrowPending = false;
         gameState._myThrowInFlight = false;
+        LocalGame.save();
 
         updateUI();
 
+        const gs = gameState;
         setTimeout(() => {
+            if (gameState !== gs || gs.onlineMode) return;
             if (isBotTurn()) {
                 triggerBotTurn();
             } else {
@@ -1602,7 +1743,7 @@
             gameState.phase = 'scoring';
             gameState.deliveredStone = null;
             VIEW.followStone = false;
-            setTimeout(() => endEnd(), 1500);
+            scheduleEndEnd();
             return true;
         }
         return false;
@@ -1677,6 +1818,7 @@
     // UI
     // --------------------------------------------------------
     function updateUI() {
+        refreshShotTools();
         const teamLabel = document.getElementById('current-team-label');
         const stonesLabel = document.getElementById('stones-remaining');
 
@@ -1767,7 +1909,8 @@
         // Check if all 16 stones have been thrown
         if (gameState.redThrown >= 8 && gameState.yellowThrown >= 8) {
             gameState.phase = 'scoring';
-            setTimeout(() => endEnd(), 1500);
+            LocalGame.save();
+            scheduleEndEnd();
             return;
         }
 
@@ -1780,6 +1923,7 @@
 
         gameState.phase = 'aiming';
         gameState.deliveredStone = null;
+        LocalGame.save();
         updateUI();
 
         document.getElementById('aim-slider').value = 0;
@@ -2701,36 +2845,44 @@
     // --------------------------------------------------------
     // REPLAY LAST SHOT
     // --------------------------------------------------------
-    function showReplayButton() {
-        const btn = document.getElementById('replay-btn');
-        if (btn) btn.style.display = '';
+    // v136: Replay and Nominate stay up for the whole online game, for either
+    // player's last shot. They only pause while a stone is moving.
+    function refreshShotTools() {
+        const replaying = gameState.isReplaying;
+        const hasShot = gameState.onlineMode && !!gameState.lastOpponentShot && !!gameState.lastOpponentShotStones;
+        const busy = gameState.phase !== 'aiming' && gameState.phase !== 'gameover';
+        const replayBtn = document.getElementById('replay-btn');
+        const submitBtn = document.getElementById('submit-shot-btn');
+        const done = gameState._nomination === 'done';
+        replayBtn.style.display = hasShot && !replaying ? '' : 'none';
+        replayBtn.disabled = busy;
+        submitBtn.style.display = hasShot && !replaying ? '' : 'none';
+        submitBtn.disabled = busy || !!gameState._nomination;
+        submitBtn.classList.toggle('submitted', done);
+        submitBtn.querySelector('span').textContent = done ? 'Nominated' : 'Nominate';
+        document.getElementById('skip-replay-btn').style.display = replaying ? '' : 'none';
+        document.getElementById('gameover-tools').style.display = hasShot ? '' : 'none';
+        const overBtn = document.getElementById('gameover-nominate');
+        overBtn.disabled = !!gameState._nomination;
+        overBtn.textContent = done ? '\u2705 Nominated' : '\u2B50 Nominate last shot';
     }
 
-    function hideReplayButton() {
-        const btn = document.getElementById('replay-btn');
-        if (btn) btn.style.display = 'none';
-    }
-
-    function showSubmitShotButton() {
-        const btn = document.getElementById('submit-shot-btn');
-        if (btn) {
-            btn.style.display = '';
-            btn.textContent = '\u2B50 Submit';
-            btn.classList.remove('submitted');
-            btn.disabled = false;
-        }
-    }
-
-    function hideSubmitShotButton() {
-        const btn = document.getElementById('submit-shot-btn');
-        if (btn) btn.style.display = 'none';
+    function nominateLastShot() {
+        if (gameState._nomination || !gameState.lastOpponentShot) return;
+        gameState._nomination = 'sending';
+        CurlingNetwork.sendSubmitShot();
+        refreshShotTools();
+        // No answer (connection dropped)? Let them try again
+        const gs = gameState;
+        setTimeout(() => {
+            if (gs._nomination === 'sending') { gs._nomination = ''; refreshShotTools(); }
+        }, 6000);
     }
 
     function skipReplay() {
         if (!gameState.isReplaying || !gameState._replayRestore) return;
         console.log('[REPLAY] Skipping replay');
         gameState._replayRestore();
-        document.getElementById('skip-replay-btn').style.display = 'none';
     }
 
     // v112a: replayLastShot accepts optional speed and team override
@@ -2738,6 +2890,7 @@
     // throwerTeam: which team threw (defaults to opponent)
     function replayLastShot(speed, throwerTeam) {
         if (!gameState.lastOpponentShot || !gameState.lastOpponentShotStones || gameState.isReplaying) return;
+        if (gameState.phase !== 'aiming' && gameState.phase !== 'gameover') return; // a stone is moving
 
         const shot = gameState.lastOpponentShot;
         const savedStones = gameState.lastOpponentShotStones;
@@ -2756,9 +2909,7 @@
         // Deliver the shot on the snapshot board
         gameState.isReplaying = true;
         gameState.simSpeed = speed || 9.0; // default 3x for opponent replays
-        hideReplayButton();
-        hideSubmitShotButton();
-        document.getElementById('skip-replay-btn').style.display = '';
+        refreshShotTools();
 
         // Determine the team that threw
         const replayTeam = throwerTeam || gameState._lastShotThrower || (gameState.myTeam === 'red' ? 'yellow' : 'red');
@@ -2824,8 +2975,8 @@
             // Reset sweep UI
             document.getElementById('sweep-toggle-btn').classList.remove('sweeping');
             document.getElementById('sweep-toggle-btn').textContent = 'SWEEP';
-            document.getElementById('skip-replay-btn').style.display = 'none';
             updateUI();
+            if (realPhase === 'gameover') document.getElementById('game-over-screen').style.display = 'flex';
         };
     }
 
@@ -2876,16 +3027,16 @@
 
         // Apply sweep if available
         gameState._simStepCount = 0;
-        if (params.sweepLevel && params.sweepLevel !== 'none') {
+        if (params.sweepLevel && params.sweepLevel !== 'none' && !(params.sweepTimeline && params.sweepTimeline.length)) {
             gameState.isSweeping = true;
             gameState.sweepLevel = params.sweepLevel;
             gameState._replaySweepTimeline = null;
         } else {
             gameState.isSweeping = false;
-            gameState._replaySweepTimeline = null;
+            gameState._replaySweepTimeline = params.sweepTimeline && params.sweepTimeline.length ? params.sweepTimeline : null;
         }
 
-        document.getElementById('skip-replay-btn').style.display = '';
+        refreshShotTools();
 
         // When replay finishes, restore state and return to Best Shots panel
         gameState._replayRestore = () => {
@@ -2901,7 +3052,6 @@
             VIEW.followStone = false;
             document.getElementById('sweep-toggle-btn').classList.remove('sweeping');
             document.getElementById('sweep-toggle-btn').textContent = 'SWEEP';
-            document.getElementById('skip-replay-btn').style.display = 'none';
             updateUI();
 
             SplitWatch.hide();
@@ -2968,26 +3118,9 @@
             // while we're away; network.js tells the server we're hidden.
             if (gameState.isSweeping) stopSweeping();
             console.log('[VISIBILITY] Screen off in online mode — server handles physics');
-        } else if (document.hidden && !gameState.onlineMode) {
-            // Local/bot mode: fast-forward physics synchronously before browser suspends.
-            if ((gameState.phase === 'delivering' || gameState.phase === 'settling')
-                && !gameState.isReplaying) {
-                console.log('[VISIBILITY] Screen off during local throw — fast-forwarding + nextTurn');
-                if (physicsWorker && gameState._workerActive) {
-                    physicsWorker.postMessage({ type: 'stop' });
-                    gameState._workerActive = false;
-                }
-                fastForwardPhysics();
-                checkFGZViolation();
-                gameState.phase = 'waitingNextTurn';
-                gameState.isSweeping = false;
-                document.getElementById('sweep-toggle-btn').style.display = 'none';
-                VIEW.followStone = false;
-                nextTurn();
-            } else if (gameState.phase === 'waitingNextTurn') {
-                console.log('[VISIBILITY] Screen off during waitingNextTurn — firing nextTurn now');
-                nextTurn();
-            }
+        } else if (document.hidden) {
+            // Local/bot mode: finish the stone now, before the browser suspends us
+            settleLocalThrow();
         }
         // v130: Screen coming back — network.js verifies the socket (ping/pong)
         // and onConnectionVerified pulls the authoritative snapshot. No popup,
@@ -2997,6 +3130,8 @@
             if (CurlingNetwork.isConnected()) CurlingNetwork.requestState();
         }
     });
+
+    window.addEventListener('pagehide', settleLocalThrow); // refresh or close mid-stone
 
     function gameLoop(timestamp) {
         // Skip updates when tab is hidden (saves battery, prevents drift)
@@ -3176,6 +3311,8 @@
             // v130: no local end-of-end "repair" online — the server owns scoring
             checkOpponentThrowPendingTimeout(frameTime);
             logStateSnapshot(timestamp); // v111
+        } else {
+            checkBotIdle(frameTime);
         }
 
         // Tick stone animations (settle bounce + fade-out)
@@ -3632,6 +3769,7 @@
         }
 
         // Local/bot mode — original behavior
+        if (isBotTurn()) return; // the bot sweeps its own stones
         if (gameState.phase === 'delivering' && gameState.deliveredStone?.moving) {
             gameState.isSweeping = true;
             if (gameState.sweepLevel === 'none') {
@@ -3713,8 +3851,14 @@
 
     // New game button
     document.getElementById('new-game-btn').addEventListener('click', () => {
-        document.getElementById('game-over-screen').style.display = 'none';
-        resetGame();
+        LocalGame.restart();
+    });
+
+    document.getElementById('local-new-game').addEventListener('click', () => {
+        if (!LocalGame.confirmRestart()) return;
+        LocalGame.restart();
+        settingsDropdown.classList.remove('open');
+        settingsToggle.classList.remove('active');
     });
 
     function resetGame() {
@@ -3761,6 +3905,7 @@
             lastOpponentShot: null,
             lastOpponentShotStones: null,
             isReplaying: false,
+            _nomination: '',
             _nextTurnScheduled: false,
             _opponentThrowPending: false,
             _myThrowInFlight: false,
@@ -3776,9 +3921,7 @@
         fgzViolation = null;
         extraEndNotice = null;
         hogLineViolation = null;
-        hideReplayButton();
-        hideSubmitShotButton();
-        document.getElementById('skip-replay-btn').style.display = 'none';
+        refreshShotTools();
 
         document.getElementById('zoom-btn').classList.remove('zoomed');
         document.getElementById('red-total').textContent = '0';
@@ -3804,6 +3947,7 @@
     settingsToggle.addEventListener('click', (e) => {
         e.stopPropagation();
         const isOpen = settingsDropdown.classList.toggle('open');
+        document.getElementById('chat-popup').style.display = 'none'; // one menu at a time
         settingsToggle.classList.toggle('active', isOpen);
     });
 
@@ -3847,8 +3991,6 @@
         updateModeUI();
         document.getElementById('sweep-toggle-btn').style.display = 'none';
         document.getElementById('sweep-toggle-btn').classList.remove('sweeping', 'opponent-sweeping');
-        hideReplayButton();
-        hideSubmitShotButton();
         // Clear player names from scoreboard
         document.getElementById('red-player-name').textContent = '';
         document.getElementById('yellow-player-name').textContent = '';
@@ -3856,7 +3998,9 @@
 
     document.getElementById('mode-1p').addEventListener('click', () => {
         clearOnlineMode('mode-1p-button');
+        LocalGame.open('1p');
         gameState.botMode = true;
+        updateUI();
         document.getElementById('mode-1p').classList.add('active');
         document.getElementById('mode-2p').classList.remove('active');
         document.getElementById('mode-online').classList.remove('active');
@@ -3872,7 +4016,9 @@
 
     document.getElementById('mode-2p').addEventListener('click', () => {
         clearOnlineMode('mode-2p-button');
+        LocalGame.open('2p');
         gameState.botMode = false;
+        updateUI();
         document.getElementById('mode-2p').classList.add('active');
         document.getElementById('mode-1p').classList.remove('active');
         document.getElementById('mode-online').classList.remove('active');
@@ -3888,10 +4034,8 @@
 
     document.querySelectorAll('.diff-btn').forEach(btn => {
         btn.addEventListener('click', () => {
-            document.querySelectorAll('.diff-btn').forEach(b => b.classList.remove('active'));
-            btn.classList.add('active');
-            const level = btn.id.replace('diff-', '');
-            CurlingBot.setDifficulty(level);
+            selectDifficulty(btn.id.replace('diff-', ''));
+            if (gameState.phase === 'aiming') LocalGame.save();
             settingsDropdown.classList.remove('open');
             settingsToggle.classList.remove('active');
         });
@@ -3900,11 +4044,10 @@
     // Ends selector for local/bot games
     document.querySelectorAll('.ends-local-btn').forEach(btn => {
         btn.addEventListener('click', () => {
+            if (!LocalGame.confirmRestart()) return;
             document.querySelectorAll('.ends-local-btn').forEach(b => b.classList.remove('active'));
             btn.classList.add('active');
-            gameState.totalEnds = parseInt(btn.dataset.ends);
-            resetGame();
-            updateUI();
+            LocalGame.restart();
             settingsDropdown.classList.remove('open');
             settingsToggle.classList.remove('active');
         });
@@ -4677,6 +4820,9 @@
     chatBtn.addEventListener('click', () => {
         chatPopup.style.display = chatPopup.style.display === 'none' ? 'flex' : 'none';
     });
+    document.addEventListener('click', (e) => {
+        if (!chatBtn.contains(e.target) && !chatPopup.contains(e.target)) chatPopup.style.display = 'none';
+    });
 
     // Replay last shot button
     document.getElementById('replay-btn').addEventListener('click', () => {
@@ -4689,12 +4835,12 @@
 
     // v120: Submit shot for Best Shot of the Week
     document.getElementById('submit-shot-btn').addEventListener('click', () => {
-        const btn = document.getElementById('submit-shot-btn');
-        if (btn.disabled || !gameState._lastThrowData) return;
-        const d = gameState._lastThrowData;
-        CurlingNetwork.sendSubmitShot(d.throwParams, d.preThrowStones, d.finalStones, d.throwerTeam);
-        btn.textContent = 'Submitting...';
-        btn.disabled = true;
+        nominateLastShot();
+    });
+    document.getElementById('gameover-nominate').addEventListener('click', nominateLastShot);
+    document.getElementById('gameover-replay').addEventListener('click', () => {
+        document.getElementById('game-over-screen').style.display = 'none';
+        replayLastShot(); // the game-over screen comes back when it ends
     });
 
     // Preset message buttons
@@ -4830,6 +4976,7 @@
 
         CurlingNetwork.onGameStart(({ yourTeam, opponent, totalEnds, isAsync, roomCode, opponentOnline, gameState: snap }) => {
             const wasInThisGame = gameState.onlineMode && gameState.roomCode === roomCode && !!gameState.myTeam;
+            LocalGame.park();
             gameState.myTeam = yourTeam;
             gameState.onlineMode = true;
             gameState.botMode = false;
@@ -4866,7 +5013,6 @@
             if (gameState.isReplaying && gameState._replayRestore) {
                 gameState._replayRestore();
             }
-            hideReplayButton();
             const endOverlay = document.getElementById('end-summary-overlay');
             if (endOverlay && endOverlay.style.display !== 'none') endOverlay.style.display = 'none';
             if (typeof data.seq === 'number') gameState._lastSeq = Math.max(gameState._lastSeq, data.seq);
@@ -4987,17 +5133,9 @@
                 lastThrowerTeam: data.throwerTeam,
                 splitTime: data.splitTime,
             };
-            if (!applyServerSnapshot(snap, { fromResult: true, endComplete: !!data.endComplete })) return;
-
-            // v120: full throw data for Best Shot submission
-            if (data.throwParams && data.preThrowStones) {
-                gameState._lastThrowData = {
-                    throwParams: data.throwParams,
-                    preThrowStones: data.preThrowStones,
-                    finalStones: data.endStones || data.stones || [],
-                    throwerTeam: data.throwerTeam || gameState.myTeam,
-                };
-            }
+            if (!applyServerSnapshot(snap)) return;
+            gameState._nomination = ''; // a new shot to nominate
+            refreshShotTools();
 
             if (data.gameOver) return; // applyServerSnapshot showed the game-over screen
 
@@ -5005,18 +5143,12 @@
                 const lastEndResult = (data.endScores && data.endScores.length > 0)
                     ? data.endScores[data.endScores.length - 1]
                     : { team: null, points: 0 };
-                gameState.lastOpponentShot = null;
-                gameState.lastOpponentShotStones = null;
-                hideReplayButton();
                 showEndSummary(data.currentEnd - 1, lastEndResult.team, lastEndResult.points, data.hammer);
                 return;
             }
 
             document.getElementById('aim-slider').value = 0;
             document.getElementById('aim-value').textContent = '0.0°';
-            if (data.throwerTeam === gameState.myTeam && localStorage.getItem('curling_token')) {
-                showSubmitShotButton();
-            }
         });
 
         // Full snapshot on request (tab return, sync button, stuck throw, dup throw)
@@ -5145,6 +5277,7 @@
             console.log('[GAME] onReconnected: team=' + yourTeam + ' room=' + roomCode + ' seq=' + (serverState && serverState.seq));
             gameState._pendingAsyncResume = null;
             const switchingGames = gameState.roomCode && roomCode && gameState.roomCode !== roomCode;
+            LocalGame.park();
             gameState.myTeam = yourTeam;
             gameState.onlineMode = true;
             gameState.botMode = false;
@@ -5154,7 +5287,7 @@
             if (roomCode) gameState.roomCode = roomCode;
             if (switchingGames) {
                 document.getElementById('end-summary-overlay').style.display = 'none';
-                hideSubmitShotButton();
+                gameState._nomination = '';
             }
             enterOnlineGameUI();
             _endOfEndStuckTimer = 0;
@@ -5360,18 +5493,9 @@
         });
 
         CurlingNetwork.onShotSubmitResult(({ success, error }) => {
-            const btn = document.getElementById('submit-shot-btn');
-            if (success) {
-                btn.textContent = '\u2705 Submitted!';
-                btn.classList.add('submitted');
-            } else {
-                btn.textContent = error || 'Error';
-                btn.disabled = false;
-                setTimeout(() => {
-                    btn.textContent = '\u2B50 Submit';
-                    btn.classList.remove('submitted');
-                }, 3000);
-            }
+            gameState._nomination = success ? 'done' : '';
+            refreshShotTools();
+            showLobbyToast(success ? 'Nominated for Shot of the Week \u2B50' : (error || 'Could not nominate that shot'));
         });
 
         CurlingNetwork.onVoteShotResult(({ success, shotId, newVoteCount }) => {
@@ -5428,6 +5552,7 @@
         CurlingNetwork.onAuthSuccess(({ token, username, rank }) => {
             localStorage.setItem('curling_token', token);
             localStorage.setItem('curling_username', username);
+            localStorage.setItem('curling_has_account', '1');
             document.getElementById('user-info-bar').style.display = 'flex';
             document.getElementById('logged-in-as').textContent = username;
             // Show rank badge
@@ -5480,6 +5605,16 @@
             PushSetup.onVapidKey(key);
         });
 
+        // Something in a game or invite failed. The player stays signed in.
+        CurlingNetwork.onGameError(({ error }) => {
+            showLobbyToast(error);
+            CurlingNetwork.sendGetMyGames();
+            if (document.getElementById('lobby-join-panel').style.display !== 'none') {
+                document.getElementById('join-error').textContent = error;
+                document.getElementById('join-error').style.display = 'block';
+            }
+        });
+
         CurlingNetwork.onAuthError(({ error }) => {
             // If Google username picker is visible, show error there
             if (document.getElementById('google-username-form').style.display !== 'none') {
@@ -5488,7 +5623,14 @@
                 errEl.style.display = 'block';
                 return;
             }
-            // If auto-login token expired, clear it
+            // Signed in on this device, but this connection wasn't yet
+            const savedToken = localStorage.getItem('curling_token');
+            if (error === 'Not logged in' && savedToken) {
+                CurlingNetwork.sendTokenLogin(savedToken);
+                showLobbyToast('Signing you back in \u2014 please try that again');
+                return;
+            }
+            // The saved login has expired, or there never was one
             localStorage.removeItem('curling_token');
             localStorage.removeItem('curling_username');
             localStorage.removeItem('curling_country');
@@ -5500,7 +5642,8 @@
                 document.getElementById('auth-panel').style.display = 'flex';
                 document.getElementById('lobby-menu').style.display = 'none';
                 const errEl = document.getElementById('auth-error');
-                errEl.textContent = error === 'Session expired' ? 'Session expired — please log in again.' : error;
+                errEl.textContent = error === 'Session expired' ? 'Session expired — please log in again.'
+                    : error === 'Not logged in' ? 'Log in or sign up to play online.' : error;
                 errEl.style.display = 'block';
                 // Show invite banner if there's a pending join (token expired for share link user)
                 if (_pendingJoinCode) {
@@ -5616,10 +5759,7 @@
                     showLobbyPanel('lobby-menu');
                 }
             } else {
-                // Show auth panel
-                document.getElementById('auth-panel').style.display = 'flex';
-                document.getElementById('user-info-bar').style.display = 'none';
-                document.getElementById('lobby-menu').style.display = 'none';
+                showAuthPanel();
             }
         }).catch((err) => {
             console.error('[CONNECT] Failed to connect to server:', err);
@@ -5917,6 +6057,15 @@
     // --------------------------------------------------------
     // AUTH BUTTON HANDLERS
     // --------------------------------------------------------
+    // First time here (or here from an invite)? Open on Sign up.
+    function showAuthPanel() {
+        document.getElementById('auth-panel').style.display = 'flex';
+        document.getElementById('user-info-bar').style.display = 'none';
+        document.getElementById('lobby-menu').style.display = 'none';
+        const tab = localStorage.getItem('curling_has_account') ? 'auth-login-tab' : 'auth-register-tab';
+        document.getElementById(tab).click();
+    }
+
     document.getElementById('auth-login-tab').addEventListener('click', () => {
         document.getElementById('auth-login-tab').classList.add('active');
         document.getElementById('auth-register-tab').classList.remove('active');
@@ -5962,8 +6111,8 @@
             document.getElementById('auth-error').style.display = 'block';
             return;
         }
-        if (!securityQuestion || !securityAnswer) {
-            document.getElementById('auth-error').textContent = 'Security question and answer required';
+        if (!!securityQuestion !== !!securityAnswer) {
+            document.getElementById('auth-error').textContent = 'Password recovery needs both a question and an answer';
             document.getElementById('auth-error').style.display = 'block';
             return;
         }
@@ -5971,9 +6120,11 @@
         CurlingNetwork.sendRegister(username, password, country, securityQuestion, securityAnswer, firstName, lastName);
     });
 
-    document.getElementById('reg-security-answer').addEventListener('keydown', (e) => {
-        if (e.code === 'Enter') document.getElementById('auth-register-btn').click();
-    });
+    for (const id of ['reg-password', 'reg-security-answer']) {
+        document.getElementById(id).addEventListener('keydown', (e) => {
+            if (e.code === 'Enter') document.getElementById('auth-register-btn').click();
+        });
+    }
 
     document.getElementById('google-username-submit').addEventListener('click', () => {
         const username = document.getElementById('google-username').value.trim();
@@ -5997,18 +6148,8 @@
     });
 
     document.getElementById('auth-skip').addEventListener('click', () => {
-        document.getElementById('auth-panel').style.display = 'none';
-        document.getElementById('lobby-friends').style.display = 'none';
-        document.getElementById('lobby-leaderboard').style.display = 'none';
-        document.getElementById('lobby-history').style.display = 'none';
-        document.getElementById('lobby-best-shots').style.display = 'none';
-        document.getElementById('lobby-my-games').style.display = 'none';
-        // If there's a pending join code (from share link), auto-join now
-        if (_pendingJoinCode) {
-            executePendingJoin();
-        } else {
-            showLobbyPanel('lobby-menu');
-        }
+        // v136: online needs an account, so this just goes back
+        document.getElementById('lobby-back').click();
     });
 
     // ---- PASSWORD RECOVERY ----
@@ -6120,7 +6261,14 @@
         const el = document.getElementById('welcome-screen');
         el.style.display = '';
         el.style.opacity = '1';
+        describeLocalGames();
     }
+
+    function describeLocalGames() {
+        document.getElementById('welcome-1p-desc').textContent = LocalGame.describe('1p', 'Play vs AI');
+        document.getElementById('welcome-2p-desc').textContent = LocalGame.describe('2p', 'Pass & Play');
+    }
+    describeLocalGames();
 
     document.getElementById('welcome-1p').addEventListener('click', () => {
         dismissWelcome();
@@ -6141,7 +6289,7 @@
     // URL AUTO-JOIN (?join=XXXX)
     // --------------------------------------------------------
     // When a friend opens a share link, we store the join code and give them
-    // a chance to login/register/play as guest. Once they auth (or skip),
+    // a chance to log in or sign up. Once they do,
     // we auto-join the room. If they already have a saved token, it joins
     // immediately after token login succeeds.
     let _pendingJoinCode = null;
@@ -6180,7 +6328,7 @@
         // Clean the URL so refresh doesn't re-join
         history.replaceState({}, '', window.location.pathname);
 
-        // Store the code — it will be used after auth or guest skip
+        // Store the code — it will be used after auth
         _pendingJoinCode = joinCode.toUpperCase();
 
         // Dismiss welcome screen if present
@@ -6215,10 +6363,8 @@
                 document.getElementById('room-code-input').value = joinCode.toUpperCase();
                 document.getElementById('join-error').style.display = 'none';
             } else {
-                // Not logged in — show auth panel so they can login/register/play as guest
-                document.getElementById('auth-panel').style.display = 'flex';
-                document.getElementById('user-info-bar').style.display = 'none';
-                document.getElementById('lobby-menu').style.display = 'none';
+                // Not logged in — a quick sign-up, then straight into the game
+                showAuthPanel();
                 document.getElementById('auth-error').style.display = 'none';
                 // Show the invite banner so they know why they're here
                 document.getElementById('join-invite-banner').style.display = 'block';
@@ -6268,9 +6414,7 @@
                 showLobbyPanel('lobby-menu');
             } else {
                 // Not logged in — show auth panel; after login, onAuthSuccess handles resume
-                document.getElementById('auth-panel').style.display = 'flex';
-                document.getElementById('user-info-bar').style.display = 'none';
-                document.getElementById('lobby-menu').style.display = 'none';
+                showAuthPanel();
             }
         }).catch(() => {
             _pendingResumeCode = null;
@@ -6344,6 +6488,16 @@
 
     resizeCanvas();
     updateUI();
+    // The phone panel is as tall as its controls; keep the ice in step with it
+    if ('ResizeObserver' in window) {
+        const panel = document.getElementById('ui-overlay');
+        let panelHeight = panel.offsetHeight;
+        new ResizeObserver(() => {
+            if (panel.offsetHeight === panelHeight) return;
+            panelHeight = panel.offsetHeight;
+            resizeCanvas();
+        }).observe(panel);
+    }
     // Deferred resize to catch mobile layout after UI panel is measured
     requestAnimationFrame(() => {
         resizeCanvas();
