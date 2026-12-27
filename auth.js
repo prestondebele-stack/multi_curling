@@ -772,7 +772,7 @@ async function cancelGame(gameCode, userId) {
             [gameCode, userId]
         );
         if (result.rows.length === 0) return { error: 'Game not found or already started' };
-        return { success: true };
+        return { success: true, invitedUserId: result.rows[0].invited_user_id };
     } catch (e) {
         console.error('Cancel game error:', e.message);
         return { error: 'Cancel failed' };

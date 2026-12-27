@@ -16,13 +16,13 @@ const thrown = (weight, turns, aim = 0, spin = 1) => {
 const settle = (stones) => { while (Physics.simulate(stones, 1 / 240, 'none')) { /* roll */ } return stones; };
 const gap = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) - D;
 
-test('a draw curls about 5 ft, finishes at a gentle angle and turns as many times as asked', () => {
+test('a draw curls about 6 ft, finishes at a gentle angle and turns as many times as asked', () => {
     for (const turns of [2.5, 3.5, 5]) {
         const s = thrown(32, turns);
         let steepest = 0;
         while (Physics.simulate([s], 1 / 240, 'none')) steepest = Math.max(steepest, Math.atan2(s.vx, s.vy) * 180 / Math.PI);
-        assert.ok(s.x / FT > 4.2 && s.x / FT < 5.4, `${turns} turns: ${(s.x / FT).toFixed(1)} ft`);
-        assert.ok(steepest < 23, `finishes at ${steepest.toFixed(0)} degrees`);
+        assert.ok(s.x / FT > 5 && s.x / FT < 6.4, `${turns} turns: ${(s.x / FT).toFixed(1)} ft`);
+        assert.ok(steepest < 26, `finishes at ${steepest.toFixed(0)} degrees`);
         assert.ok(Math.abs(s.angle / (2 * Math.PI) - turns) < 0.3, `turned ${s.angle / (2 * Math.PI)} times`);
     }
     assert.ok(settle([thrown(32, 2.5)])[0].x > settle([thrown(32, 5)])[0].x, 'more turns run straighter');

@@ -553,3 +553,81 @@ test('messages: delivered in the game, and as a notification when the player is 
     await waitUntil(() => pushes.some(p => p.kind === 'chat' && p.gameCode === code && p.body === 'Good luck!'), 3000, 'chat push');
     red.close(); yellow.close();
 });
+
+// ---- v138: home screen, invites that open the game ----
+const userIdOf = async (asker, username) => {
+    asker.send({ type: 'search_users', query: username });
+    return (await asker.next('search_results')).results.find(u => u.username === username).id;
+};
+const myGames = async (c) => {
+    c.drop('my_games');
+    c.send({ type: 'get_my_games' });
+    return (await c.next('my_games')).games;
+};
+
+test('invites: listed at once, alert opens the game, a "no thanks" reaches the sender', async () => {
+    const host = await newUser('host');
+    const pal = await newUser('pal');
+    const palId = await userIdOf(host, pal.username);
+    const code = await newAsyncGame(host);
+
+    host.send({ type: 'send_game_invite', toUserId: palId, gameCode: code });
+    await pal.next('game_invite_received', m => m.gameCode === code);
+    assert.ok((await myGames(pal)).some(g => g.gameCode === code && g.isPendingInvite && g.opponentName === host.username));
+    await waitUntil(() => pushes.some(p => p.userId === palId && p.kind === 'invite' && p.gameCode === code), 3000, 'invite push');
+
+    pal.send({ type: 'decline_invite', code });
+    assert.equal((await host.next('game_invite_denied')).byUsername, pal.username);
+    assert.ok(!(await myGames(pal)).some(g => g.gameCode === code));
+
+    // Asked again, they can change their mind
+    host.send({ type: 'send_game_invite', toUserId: palId, gameCode: code });
+    await pal.next('game_invite_received');
+    pal.send({ type: 'join_room', code }); // what tapping the alert or "Play" sends
+    assert.equal((await pal.next('game_start')).roomCode, code);
+    assert.equal((await host.next('game_start')).roomCode, code);
+    host.close(); pal.close();
+});
+
+test('invites: cancelling the game takes the invite off the other list', async () => {
+    const host = await newUser('host');
+    const pal = await newUser('pal');
+    const code = await newAsyncGame(host);
+    host.send({ type: 'send_game_invite', toUserId: await userIdOf(host, pal.username), gameCode: code });
+    await pal.next('game_invite_received');
+    pal.drop('my_games_changed');
+    host.send({ type: 'cancel_game', code });
+    await pal.next('my_games_changed');
+    assert.equal((await myGames(pal)).length, 0);
+    host.close(); pal.close();
+});
+
+test('taking an invite in the middle of a game keeps that game', async () => {
+    const { red, yellow, code } = await startMatch();
+    const host = await newUser('host');
+    const second = await newAsyncGame(host);
+    red.send({ type: 'join_room', code: second });
+    assert.equal((await red.next('game_start')).roomCode, second);
+    await yellow.next('game_mode_changed', m => m.mode === 'async');
+
+    const games = await myGames(red);
+    assert.deepEqual(games.map(g => g.gameCode).sort(), [code, second].sort());
+    red.send({ type: 'resume_game', code });
+    assert.equal((await red.next('reconnected')).yourTeam, 'red');
+    red.close(); yellow.close(); host.close();
+});
+
+test('presence: only the game on screen gets the online dot', async () => {
+    const { red, yellow } = await startMatch();
+    const host = await newUser('host');
+    const second = await newAsyncGame(host);
+    yellow.send({ type: 'join_room', code: second }); // yellow now looks at another game
+    await yellow.next('game_start');
+    await sleep(200);
+    yellow.msgs = [];
+    const again = await reopen(red); // red comes back online elsewhere
+    again.send({ type: 'token_login', token: red.token });
+    await yellow.next('my_games_changed');
+    assert.ok(!yellow.has('opponent_presence'));
+    red.close(); again.close(); yellow.close(); host.close();
+});

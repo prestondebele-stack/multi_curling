@@ -638,6 +638,14 @@ async function attachJoinerToAsyncGame(ws, session, gameCode) {
         room = await hydrateRoom(gameCode);
     }
     if (!room) return { error: 'Game not found' };
+
+    // v138: joining from inside another game steps out of that one first
+    const prevRoom = rooms.get(playerRooms.get(ws));
+    if (prevRoom && prevRoom !== room) {
+        const pi = getPlayerIndex(prevRoom, ws);
+        if (pi !== -1) detachSeat(prevRoom, pi);
+    }
+
     room.persisted = true;
     room.isAsync = true;
     room.state.phase = 'playing';
@@ -1350,15 +1358,17 @@ async function broadcastPresenceToAsyncOpponents(userId, online) {
             `SELECT CASE WHEN red_user_id = $1 THEN yellow_user_id ELSE red_user_id END AS opponent_id
              FROM async_games
              WHERE (red_user_id = $1 OR yellow_user_id = $1)
-               AND phase != 'finished'
-               AND red_user_id IS NOT NULL AND yellow_user_id IS NOT NULL`,
+               AND phase != 'finished'`,
             [userId]
         );
         for (const row of result.rows) {
             if (!row.opponent_id) continue;
             const oppWs = onlineUsers.get(row.opponent_id);
             if (oppWs && oppWs.readyState === WebSocket.OPEN) {
-                send(oppWs, { type: 'opponent_presence', online });
+                // Only the game on their screen shows the dot; the rest is a list update
+                const room = rooms.get(playerRooms.get(oppWs));
+                const inThisGame = room && [0, 1].some(i => seatUserId(room, i) === userId);
+                send(oppWs, inThisGame ? { type: 'opponent_presence', online } : { type: 'my_games_changed' });
             }
         }
     } catch (e) {
@@ -1381,17 +1391,10 @@ function cleanupInvitesForUser(userId) {
     }
 }
 
-// v124: Deliver pending async game invites when a user logs in
-async function deliverPendingAsyncInvites(ws, userId) {
+// The invite was answered or its game is gone. (My Games lists open invites.)
+function forgetInvites(gameCode) {
     for (const [inviteId, inv] of pendingInvites) {
-        if (inv.toUserId === userId && inv.gameCode) {
-            try {
-                const profile = await auth.getProfile(inv.fromUserId);
-                const fromRank = profile ? profile.rank : auth.getRank(1200);
-                send(ws, { type: 'game_invite_received', inviteId, fromUserId: inv.fromUserId,
-                    fromUsername: inv.fromUsername, fromRank, gameCode: inv.gameCode });
-            } catch (e) { /* non-critical */ }
-        }
+        if (inv.gameCode === gameCode) pendingInvites.delete(inviteId);
     }
 }
 
@@ -1628,7 +1631,6 @@ async function handleMessage(ws, message) {
                 const profile = await auth.getProfile(result.userId);
                 const rank = profile ? profile.rank : auth.getRank(1200);
                 send(ws, { type: 'auth_success', token: result.token, username: result.username, rank });
-                deliverPendingAsyncInvites(ws, result.userId);
             }
             break;
         }
@@ -1645,7 +1647,6 @@ async function handleMessage(ws, message) {
                 const profile = await auth.getProfile(result.userId);
                 const rank = profile ? profile.rank : auth.getRank(1200);
                 send(ws, { type: 'auth_success', token: result.token, username: result.username, rank });
-                deliverPendingAsyncInvites(ws, result.userId);
             }
             break;
         }
@@ -1678,7 +1679,6 @@ async function handleMessage(ws, message) {
                 const profile = await auth.getProfile(session.userId);
                 const rank = profile ? profile.rank : auth.getRank(1200);
                 send(ws, { type: 'auth_success', token: data.token, username: session.username, rank });
-                deliverPendingAsyncInvites(ws, session.userId);
             }
             break;
         }
@@ -1789,10 +1789,11 @@ async function handleMessage(ws, message) {
             const session = playerSessions.get(ws);
             if (!session || !db.isAvailable()) { send(ws, { type: 'auth_error', error: 'Not logged in' }); break; }
             try {
-                const gameCode = generateRoomCode();
+                const gameCode = await generateUniqueCode();
                 const allowedEnds = [4, 6, 8, 10];
                 const totalEnds = allowedEnds.includes(data.totalEnds) ? data.totalEnds : 4;
-                await auth.createAsyncGame(gameCode, session.userId, totalEnds);
+                const created = await auth.createAsyncGame(gameCode, session.userId, totalEnds);
+                if (created.error) { send(ws, { type: 'game_error', error: created.error }); break; }
                 send(ws, { type: 'async_game_created', code: gameCode });
                 console.log(`[ASYNC] Created game ${gameCode} by ${session.username} (${totalEnds} ends)`);
             } catch (e) {
@@ -1886,6 +1887,9 @@ async function handleMessage(ws, message) {
                     send(ws, { type: 'game_error', error: result.error });
                     break;
                 }
+                forgetInvites(cancelCode);
+                const invitedWs = onlineUsers.get(result.invitedUserId);
+                if (invitedWs) send(invitedWs, { type: 'my_games_changed' });
                 // Clean up room from memory if it exists
                 const room = rooms.get(cancelCode);
                 if (room) {
@@ -1916,6 +1920,9 @@ async function handleMessage(ws, message) {
                     break;
                 }
                 send(ws, { type: 'invite_declined' });
+                forgetInvites(declineCode); // they can be asked again
+                const ownerWs = onlineUsers.get(result.rows[0].red_user_id);
+                if (ownerWs) send(ownerWs, { type: 'game_invite_denied', byUsername: session.username });
                 console.log(`[ASYNC] ${session.username} declined invite for game ${declineCode}`);
             } catch (e) {
                 console.error('Decline invite error:', e.message);
@@ -1945,7 +1952,7 @@ async function handleMessage(ws, message) {
                     const playerIdx = getPlayerIndex(room, ws);
                     const opponent = getOpponent(room, ws);
                     if (opponent && opponent.readyState === WebSocket.OPEN) {
-                        send(opponent, { type: 'opponent_forfeited', username: session.username });
+                        send(opponent, { type: 'opponent_forfeited', username: session.username, gameCode });
                         playerRooms.delete(opponent);
                     }
                     if (playerIdx !== -1) room.players[playerIdx] = null;
@@ -2015,7 +2022,6 @@ async function handleMessage(ws, message) {
                     const profile = await auth.getProfile(result.userId);
                     const rank = profile ? profile.rank : auth.getRank(1200);
                     send(ws, { type: 'auth_success', token: result.token, username: result.username, rank });
-                    deliverPendingAsyncInvites(ws, result.userId);
                 }
             } catch (e) {
                 console.error('Google login error:', e.message);
@@ -2042,7 +2048,6 @@ async function handleMessage(ws, message) {
                     const profile = await auth.getProfile(result.userId);
                     const rank = profile ? profile.rank : auth.getRank(1200);
                     send(ws, { type: 'auth_success', token: result.token, username: result.username, rank });
-                    deliverPendingAsyncInvites(ws, result.userId);
                 }
             } catch (e) {
                 console.error('Google register error:', e.message);
@@ -2334,15 +2339,15 @@ async function handleMessage(ws, message) {
                     toUserId, toUsername, fromWs: ws, createdAt: Date.now(),
                     gameCode: asyncCode    // v124: async game code
                 });
-                send(ws, { type: 'game_invite_sent', inviteId, toUsername });
-
                 // v127b: Store invited user info so invite shows in their My Games
                 if (asyncCode) {
-                    db.query(
+                    // Stored before anyone is told, so it is there when they look
+                    await db.query(
                         'UPDATE async_games SET invited_username = $1, invited_user_id = $2 WHERE game_code = $3 AND phase = $4',
                         [toUsername, toUserId, asyncCode, 'waiting']
-                    ).catch(e => console.error('[ASYNC] Failed to store invite:', e.message));
+                    );
                 }
+                send(ws, { type: 'game_invite_sent', inviteId, toUsername });
 
                 // Get sender's rank for the invite display
                 const profile = await auth.getProfile(session.userId);
@@ -2354,10 +2359,8 @@ async function handleMessage(ws, message) {
                 }
 
                 // Push notify
-                const pushMsg = asyncCode
-                    ? `${session.username} invited you to an async game!`
-                    : `${session.username} wants to play curling with you!`;
-                sendPushNotification(toUserId, 'Game Invite!', pushMsg);
+                sendPushNotification(toUserId, `${session.username} wants to play`,
+                    'Tap to start your curling game.', asyncCode ? { gameCode: asyncCode, kind: 'invite' } : undefined);
             } catch (e) {
                 console.error('Send game invite error:', e.message);
                 send(ws, { type: 'game_invite_error', error: 'Failed to send invite' });
