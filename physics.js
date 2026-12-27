@@ -58,60 +58,35 @@ const CurlingPhysics = (() => {
         }
     };
 
-    // Curl model parameters
-    // Based on asymmetric friction theory and scratch-guide mechanism
+    // Curl model
+    // Targets from club ice: a draw curls about 5 ft and finishes at a gentle
+    // angle; a takeout curls about 1 ft. More turns curl slightly less.
+    // Sideways pull = friction x a share that peaks at a slow glide and fades
+    // again as the stone stops, so stones never hook at the end.
     const CURL = {
-        // Maximum lateral curl over full travel: ~1.0-1.5 m
-        // This is modeled as a lateral force proportional to angular velocity
-        // and inversely related to linear speed (curl increases as stone slows)
-        //
-        // The curl force arises from differential friction between the
-        // fast side and slow side of the running band on pebbled ice.
-        //
-        // F_curl = curlCoefficient * angularVelocity * frictionForce / speed
-        //
-        // Direction: IN the direction of rotation (the key curling anomaly)
-        // - Clockwise spin -> curls right
-        // - Counter-clockwise spin -> curls left
-        // Tuned to produce ~1.0-1.5m lateral displacement over full draw-weight travel.
-        // A stone aimed at the edge of the house should curl to the tee line or just past,
-        // never all the way across the house (~3.6m).
-        curlCoefficient: 0.38,
+        strength: 0.262,        // peak share is half of this
+        peakSpeed: 0.6,         // m/s, where the pull is strongest
+        fullSpin: 0.3,          // rad/s: slower spin than this loses its curl
+        spinFade: 0.36,         // how much extra turns straighten the path
 
-        // Curl is stronger at lower speeds (stone curls more near the house)
-        // and with fewer rotations (less spin = more curl per revolution)
-        getForce(angularVelocity, linearSpeed, frictionForce) {
-            if (linearSpeed < 0.01) return 0;
-
-            const absOmega = Math.abs(angularVelocity);
-
-            // Speed factor: curl increases as stone slows, but caps at low speed
-            // to prevent a sharp hook in the last couple feet.
-            // At high speeds (peel/takeout), v² makes curl negligible.
-            // At low speeds, clamped so it doesn't spike near stopping.
-            const rawFactor = 1.0 / (0.15 + linearSpeed * linearSpeed);
-            const speedFactor = Math.min(rawFactor, 1.5);
-
-            // Spin efficiency: ~2.5-4 rotations is optimal
-            // Less spin = less curl, more spin = diminishing returns
-            let spinEfficiency;
-            if (absOmega < 2.5) {
-                spinEfficiency = absOmega / 2.5; // linear ramp up
-            } else if (absOmega < 5.0) {
-                spinEfficiency = 1.0; // plateau (sweet spot)
-            } else {
-                spinEfficiency = 5.0 / absOmega; // diminishing
-            }
-
-            return this.curlCoefficient * spinEfficiency * frictionForce * speedFactor;
+        // Sideways acceleration (m/s^2), before direction and sweeping
+        accel(omega, speed, frictionDecel) {
+            const spin = Math.abs(omega);
+            const u = speed / this.peakSpeed;
+            return frictionDecel * this.strength * (u / (1 + u * u)) *
+                Math.min(1, spin / this.fullSpin) * (1.25 / (1 + this.spinFade * spin));
         }
     };
 
     // Collision parameters
     const COLLISION = {
-        restitution: 0.80,      // coefficient of restitution for granite-on-granite
-        // Minimum separation distance to prevent overlap (slightly > 2*radius)
-        get minSep() { return STONE.radius * 2.0; }
+        maxRestitution: 0.92,   // granite on granite is lively on a real hit
+        softSpeed: 0.25,        // m/s: gentler touches than this lose their bounce
+        grip: 0.10,             // stone-on-stone friction (the "drag effect")
+        touchGap: 0.0005,       // m: closer than this counts as touching
+        restitution(approach) {
+            return this.maxRestitution * (1 - Math.exp(-approach / this.softSpeed));
+        }
     };
 
     // Sweeping parameters
@@ -130,6 +105,11 @@ const CurlingPhysics = (() => {
             hard: 0.90
         }
     };
+
+    // How fast stones are played back, for the game and the server alike.
+    // 1 = real time (a draw takes about 28 s). The physics and the split times
+    // stay true to life; only the waiting is shorter.
+    const PLAY_SPEED = 2;
 
     // Delivery speed mapping (weight slider 0-100 -> m/s)
     // Guard: ~2.0 m/s, Draw: ~2.7 m/s, Takeout: ~3.5 m/s, Peel: ~3.8 m/s
@@ -185,15 +165,26 @@ const CurlingPhysics = (() => {
         return Math.max(0, (timeAt(endY) - start) * SPLIT.scale);
     }
 
-    // Convert desired total rotations over travel distance to angular velocity
-    // totalRotations: full revolutions from hog to house (~28m)
-    // linearSpeed: delivery speed in m/s
+    // Starting spin that turns the stone `totalRotations` times on its way to
+    // the tee line, or to where it stops if that is sooner.
+    const SPIN_DECAY = 0.015; // share of spin lost per second
+    const spinTime = new Map();
     function rotationsToAngularVelocity(totalRotations, linearSpeed) {
-        // Distance from delivery hog line to far tee: ~28m
-        const travelDistance = 28;
-        const travelTime = travelDistance / linearSpeed;
-        // omega = 2*pi*rotations / time
-        return (2 * Math.PI * totalRotations) / travelTime;
+        const key = Math.round(linearSpeed * 1000);
+        let time = spinTime.get(key);
+        if (time === undefined) {
+            const dt = 0.01;
+            let v = key / 1000, y = SPLIT.startY, t = 0;
+            while (v > 0.005 && y < POSITIONS.farTeeLine && t < 120) {
+                v -= FRICTION.getMu(v) * 9.81 * dt;
+                y += v * dt;
+                t += dt;
+            }
+            time = Math.max(1, (1 - Math.exp(-SPIN_DECAY * t)) / SPIN_DECAY);
+            if (spinTime.size > 500) spinTime.clear();
+            spinTime.set(key, time);
+        }
+        return (2 * Math.PI * totalRotations) / time;
     }
 
     // --------------------------------------------------------
@@ -231,7 +222,6 @@ const CurlingPhysics = (() => {
             const mu = FRICTION.getMu(speed) * frictionMult;
 
             // Friction deceleration (opposing motion)
-            const frictionForce = mu * STONE.mass * g;
             const frictionDecel = mu * g;
 
             if (speed > 0.005) {
@@ -240,8 +230,8 @@ const CurlingPhysics = (() => {
 
                 // Curl force (perpendicular to motion, in direction of spin)
                 let curlFx = 0, curlFy = 0;
-                if (Math.abs(stone.omega) > 0.05) {
-                    const curlMagnitude = CURL.getForce(stone.omega, speed, frictionForce) * curlMult;
+                if (stone.omega !== 0) {
+                    const curlAccel = CURL.accel(stone.omega, speed, frictionDecel) * curlMult;
                     // Perpendicular to velocity, direction matches spin sign
                     // For stone moving in +y direction (toward house):
                     //   positive omega (CW viewed from top) -> curl in +x (right)
@@ -250,8 +240,8 @@ const CurlingPhysics = (() => {
                     const perpX = stone.vy / speed;
                     const perpY = -stone.vx / speed;
                     const sign = stone.omega > 0 ? 1 : -1;
-                    curlFx = sign * perpX * curlMagnitude / STONE.mass;
-                    curlFy = sign * perpY * curlMagnitude / STONE.mass;
+                    curlFx = sign * perpX * curlAccel;
+                    curlFy = sign * perpY * curlAccel;
                 }
 
                 // Apply friction (deceleration along direction of motion)
@@ -277,17 +267,7 @@ const CurlingPhysics = (() => {
             // maintains most of its rotation throughout its entire travel.
             // A stone with 2.5 rotations over ~15 seconds barely loses spin.
             // We model this as a very gentle exponential decay.
-            if (Math.abs(stone.omega) > 0.01) {
-                // Spin decays slowly - approximately 20% loss over full travel
-                // This matches observations that stones maintain rotation
-                const spinDecayRate = 0.015; // per second decay fraction
-                const omegaDecel = Math.abs(stone.omega) * spinDecayRate * dt;
-                if (Math.abs(stone.omega) <= omegaDecel) {
-                    stone.omega = 0;
-                } else {
-                    stone.omega -= Math.sign(stone.omega) * omegaDecel;
-                }
-            }
+            stone.omega -= stone.omega * SPIN_DECAY * dt;
 
             // Update position
             stone.x += stone.vx * dt;
@@ -297,85 +277,120 @@ const CurlingPhysics = (() => {
             stone.angle += stone.omega * dt;
         }
 
-        // Stone-to-stone collisions
-        for (let i = 0; i < stones.length; i++) {
-            if (!stones[i].active) continue;
-            for (let j = i + 1; j < stones.length; j++) {
-                if (!stones[j].active) continue;
-                resolveCollision(stones[i], stones[j]);
-            }
-        }
-
-        // Boundary checks
-        for (const stone of stones) {
-            if (!stone.active) continue;
-            checkBounds(stone);
-        }
+        collideStones(stones, dt);
 
         return anyMoving;
     }
 
-    function resolveCollision(a, b) {
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-        const minDist = COLLISION.minSep;
+    // --------------------------------------------------------
+    // COLLISIONS
+    // Works on plain arrays, so the game and the computer player's look-ahead
+    // share it. Always settles the hardest contact first and passes the hit on
+    // through touching stones, so the result doesn't depend on the order the
+    // stones were thrown in.
+    // Returns a bitmask of the stones that were hit.
+    // --------------------------------------------------------
+    const DIAMETER = 2 * STONE.radius;
+    const TOUCH = DIAMETER + COLLISION.touchGap;
+    const TOUCH2 = TOUCH * TOUCH;
+    const INERTIA = STONE.momentOfInertia / STONE.mass;
+    const GRIP_MASS = 2 * (1 + STONE.radius * STONE.radius / INERTIA);
 
-        if (dist >= minDist || dist < 0.001) return;
+    function resolveContacts(n, X, Y, VX, VY, W, ON, MOV, dt) {
+        let hit = 0;
+        for (let pass = 0; pass < 200; pass++) {
+            let a = -1, b = -1, hardest = 1e-4;
+            for (let i = 0; i < n; i++) {
+                if (!ON[i]) continue;
+                for (let j = i + 1; j < n; j++) {
+                    if (!ON[j] || (!MOV[i] && !MOV[j])) continue;
+                    const dx = X[j] - X[i], dy = Y[j] - Y[i];
+                    const d2 = dx * dx + dy * dy;
+                    if (d2 >= TOUCH2 || d2 < 1e-6) continue;
+                    const vn = ((VX[i] - VX[j]) * dx + (VY[i] - VY[j]) * dy) / Math.sqrt(d2);
+                    if (vn > hardest) { hardest = vn; a = i; b = j; }
+                }
+            }
+            if (a < 0) break;
 
-        // Normal vector (from a to b)
-        const nx = dx / dist;
-        const ny = dy / dist;
+            // Step back to the moment of contact, so the angle of the hit is exact
+            const rvx = VX[a] - VX[b], rvy = VY[a] - VY[b];
+            let dx = X[b] - X[a], dy = Y[b] - Y[a];
+            const inside = DIAMETER * DIAMETER - dx * dx - dy * dy;
+            let back = 0;
+            if (inside > 0) {
+                const rv2 = rvx * rvx + rvy * rvy, dv = dx * rvx + dy * rvy;
+                back = Math.min(dt, (Math.sqrt(dv * dv + rv2 * inside) - dv) / rv2);
+                X[a] -= VX[a] * back; Y[a] -= VY[a] * back;
+                X[b] -= VX[b] * back; Y[b] -= VY[b] * back;
+                dx = X[b] - X[a]; dy = Y[b] - Y[a];
+            }
+            const dist = Math.sqrt(dx * dx + dy * dy), nx = dx / dist, ny = dy / dist;
 
-        // Relative velocity along normal
-        const dvx = a.vx - b.vx;
-        const dvy = a.vy - b.vy;
-        const dvn = dvx * nx + dvy * ny;
+            // Bounce along the line between the centres (equal masses)
+            const vn = rvx * nx + rvy * ny;
+            const push = (1 + COLLISION.restitution(vn)) * vn / 2;
+            // Grip where the edges rub: turns the stones and drags them sideways
+            const slip = rvx * ny - rvy * nx + STONE.radius * (W[a] + W[b]);
+            const limit = COLLISION.grip * push;
+            const drag = Math.max(-limit, Math.min(limit, slip / GRIP_MASS));
+            const ix = push * nx + drag * ny, iy = push * ny - drag * nx;
+            VX[a] -= ix; VY[a] -= iy;
+            VX[b] += ix; VY[b] += iy;
+            W[a] -= drag * STONE.radius / INERTIA;
+            W[b] -= drag * STONE.radius / INERTIA;
 
-        // Only resolve if stones are approaching
-        if (dvn <= 0) return;
+            X[a] += VX[a] * back; Y[a] += VY[a] * back;
+            X[b] += VX[b] * back; Y[b] += VY[b] * back;
+            MOV[a] = MOV[b] = 1;
+            hit |= (1 << a) | (1 << b);
+        }
 
-        // Impulse magnitude (equal mass)
-        const e = COLLISION.restitution;
-        const j = (1 + e) * dvn / 2; // equal mass simplification
-
-        // Apply impulse
-        a.vx -= j * nx;
-        a.vy -= j * ny;
-        b.vx += j * nx;
-        b.vy += j * ny;
-
-        // Transfer some angular momentum on oblique hits
-        // Tangent component of relative velocity
-        const dvt = dvx * (-ny) + dvy * nx;
-        const spinTransfer = 0.15; // fraction of tangential impulse transferred to spin
-        a.omega += spinTransfer * dvt / STONE.radius;
-        b.omega -= spinTransfer * dvt / STONE.radius;
-
-        // Separate stones to prevent overlap
-        const overlap = minDist - dist;
-        const sep = overlap / 2 + 0.001;
-        a.x -= nx * sep;
-        a.y -= ny * sep;
-        b.x += nx * sep;
-        b.y += ny * sep;
-
-        // Mark both as moving
-        a.moving = true;
-        b.moving = true;
-
-        // Track that these stones have been involved in a collision
-        // (used for hog-line exception: stones that hit another stone stay in play)
-        a.hasHitStone = true;
-        b.hasHitStone = true;
+        // Stones can touch but never overlap
+        for (let pass = 0; hit && pass < 8; pass++) {
+            let clean = true;
+            for (let i = 0; i < n; i++) {
+                if (!ON[i]) continue;
+                for (let j = i + 1; j < n; j++) {
+                    if (!ON[j]) continue;
+                    const dx = X[j] - X[i], dy = Y[j] - Y[i];
+                    const d2 = dx * dx + dy * dy;
+                    if (d2 >= DIAMETER * DIAMETER - 1e-9 || d2 < 1e-6) continue;
+                    const dist = Math.sqrt(d2), apart = (DIAMETER - dist) / 2 / dist;
+                    X[i] -= dx * apart; Y[i] -= dy * apart;
+                    X[j] += dx * apart; Y[j] += dy * apart;
+                    clean = false;
+                }
+            }
+            if (clean) break;
+        }
+        return hit;
     }
 
-    // Playing area bounds check
-    // Stones out of bounds (past back line or off sides) are removed
-    function checkBounds(stone) {
-        // These will be set by the game based on coordinate system
-        // The game translates real meters to canvas pixels
-        // Bounds are checked in real coordinates
+    // Runs resolveContacts on the game's stone objects
+    const MAX = 30;
+    const cx = new Float64Array(MAX), cy = new Float64Array(MAX), cvx = new Float64Array(MAX), cvy = new Float64Array(MAX), cw = new Float64Array(MAX);
+    const con = new Uint8Array(MAX), cmov = new Uint8Array(MAX);
+    function collideStones(stones, dt) {
+        const list = stones.filter(s => s.active).slice(0, MAX);
+        const n = list.length;
+        if (n < 2) return;
+        for (let i = 0; i < n; i++) {
+            const s = list[i];
+            cx[i] = s.x; cy[i] = s.y; cvx[i] = s.vx; cvy[i] = s.vy; cw[i] = s.omega;
+            con[i] = 1; cmov[i] = s.moving ? 1 : 0;
+        }
+        const hit = resolveContacts(n, cx, cy, cvx, cvy, cw, con, cmov, dt);
+        if (!hit) return;
+        for (let i = 0; i < n; i++) {
+            const s = list[i];
+            s.x = cx[i]; s.y = cy[i];
+            if (!(hit & (1 << i))) continue;
+            s.vx = cvx[i]; s.vy = cvy[i]; s.omega = cw[i];
+            s.moving = true;
+            // Hog-line exception: a stone that hit another one stays in play
+            s.hasHitStone = true;
+        }
     }
 
     // --------------------------------------------------------
@@ -405,69 +420,6 @@ const CurlingPhysics = (() => {
         halfWidth: SHEET.width / 2,
     };
 
-    // --------------------------------------------------------
-    // TRAJECTORY PREDICTION (for aim preview)
-    // Simplified single-stone physics — no collisions, no sweeping
-    // --------------------------------------------------------
-    function simulateTrajectory(aimDeg, weightPct, spinDir, spinAmount) {
-        const speed = weightToSpeed(weightPct);
-        const aimRad = aimDeg * Math.PI / 180;
-        const omega = rotationsToAngularVelocity(spinAmount, speed) * spinDir;
-        const dt = 0.016; // coarser timestep for preview (60 Hz)
-        const maxSteps = 600;
-        const g = 9.81;
-
-        let x = 0, y = POSITIONS.hack + 1.0;
-        let vx = speed * Math.sin(aimRad);
-        let vy = speed * Math.cos(aimRad);
-        let w = omega;
-
-        const points = [{ x, y }];
-
-        for (let i = 0; i < maxSteps; i++) {
-            const spd = Math.sqrt(vx * vx + vy * vy);
-            if (spd < 0.01) break;
-
-            // Friction
-            const mu = FRICTION.getMu(spd);
-            const frictionForce = mu * STONE.mass * g;
-            const frictionAccel = frictionForce / STONE.mass;
-            const ax = -(vx / spd) * frictionAccel;
-            const ay = -(vy / spd) * frictionAccel;
-
-            // Curl
-            let curlAx = 0, curlAy = 0;
-            if (Math.abs(w) > 0.05) {
-                const curlForce = CURL.getForce(w, spd, frictionForce);
-                const perpX = vy / spd;
-                const perpY = -vx / spd;
-                const sign = w > 0 ? 1 : -1;
-                curlAx = sign * perpX * curlForce / STONE.mass;
-                curlAy = sign * perpY * curlForce / STONE.mass;
-            }
-
-            vx += (ax + curlAx) * dt;
-            vy += (ay + curlAy) * dt;
-            x += vx * dt;
-            y += vy * dt;
-
-            // Spin decay
-            if (Math.abs(w) > 0.01) {
-                w -= Math.sign(w) * Math.abs(w) * 0.015 * dt;
-            }
-
-            // Record every 5th point
-            if (i % 5 === 0) {
-                points.push({ x, y });
-            }
-
-            // Stop if past back line
-            if (y > POSITIONS.farBackLine + 2) break;
-        }
-
-        return points;
-    }
-
     return {
         SHEET,
         HOUSE,
@@ -476,15 +428,17 @@ const CurlingPhysics = (() => {
         CURL,
         COLLISION,
         SWEEPING,
+        PLAY_SPEED,
         SPLIT,
         POSITIONS,
         simulate,
-        resolveCollision,
+        resolveContacts,
+        SPIN_DECAY,
+        TOUCH,
         weightToSpeed,
         weightLabel,
         splitTime,
         rotationsToAngularVelocity,
-        simulateTrajectory,
     };
 })();
 

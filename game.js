@@ -123,7 +123,7 @@
         sweepLevel: 'none',
         isSweeping: false,
         deliveredStone: null,
-        simSpeed: 3.0,       // simulation speed multiplier for faster gameplay
+        simSpeed: CurlingPhysics.PLAY_SPEED, // the same as on the server
         houseZoom: false,    // toggled by zoom button for close-up house view
         botMode: true,       // 1-player mode (bot plays Yellow)
         onlineMode: false,   // online multiplayer mode
@@ -1753,16 +1753,16 @@
     // Only triggers when the game is in a PASSIVE phase (aiming/waitingNextTurn)
     // with all 16 stones thrown — never during active delivery or settling.
     // v112: Safety: if _opponentThrowPending or _myThrowInFlight stays true for too long
-    // (e.g. throw_result was lost), recover after 10 seconds via ping.
+    // (e.g. throw_result was lost), ask the server for the current state.
     let _throwPendingTimer = 0;
     function checkOpponentThrowPendingTimeout(dt) {
         if ((gameState._opponentThrowPending || gameState._myThrowInFlight) && !document.hidden) {
             _throwPendingTimer += dt;
-            if (_throwPendingTimer > 12.0) {
+            if (_throwPendingTimer > 45) { // far longer than any throw
                 // v130: Don't guess — ask the server. A long throw just stays "delivering";
                 // a missed result gets fixed by the snapshot.
                 _throwPendingTimer = 0;
-                console.log('[SAFETY] throw pending for 12s — requesting server state');
+                console.log('[SAFETY] throw pending for 45s — requesting server state');
                 if (!CurlingNetwork.requestState()) CurlingNetwork.verifyConnection();
             }
         } else {
@@ -2541,9 +2541,6 @@
         }
     }
 
-    // Cache for trajectory preview (easy mode only)
-    let _trajCache = { aim: null, weight: null, spin: null, amount: null, points: null };
-
     function drawAimLine() {
         if (gameState.phase !== 'aiming') return;
 
@@ -2554,10 +2551,8 @@
         const startX = 0;
         const startY = P.hack + 1.0;
 
-        const isEasyBot = gameState.botMode && CurlingBot.getDifficulty() === 'easy';
-
         {
-            // Straight dashed aim line (every mode; Easy adds the trajectory)
+            // Straight dashed aim line (every mode)
             const lineLen = 45;
             const endX = startX + lineLen * Math.sin(aimRad);
             const endY = startY + lineLen * Math.cos(aimRad);
@@ -2570,36 +2565,6 @@
             ctx.lineTo(toCanvasX(endX), toCanvasY(endY));
             ctx.stroke();
             ctx.setLineDash([]);
-
-            // Easy mode: also show curved trajectory preview
-            if (isEasyBot) {
-                const weightPct = parseFloat(document.getElementById('weight-slider').value);
-                const spinDir = document.getElementById('spin-cw').classList.contains('active') ? 1 : -1;
-                const spinAmount = parseFloat(document.getElementById('spin-amount-slider').value);
-
-                if (_trajCache.aim !== aimDeg || _trajCache.weight !== weightPct ||
-                    _trajCache.spin !== spinDir || _trajCache.amount !== spinAmount) {
-                    _trajCache.aim = aimDeg;
-                    _trajCache.weight = weightPct;
-                    _trajCache.spin = spinDir;
-                    _trajCache.amount = spinAmount;
-                    _trajCache.points = CurlingPhysics.simulateTrajectory(aimDeg, weightPct, spinDir, spinAmount);
-                }
-
-                const pts = _trajCache.points;
-                if (pts && pts.length > 1) {
-                    ctx.strokeStyle = 'rgba(100, 100, 255, 0.45)';
-                    ctx.lineWidth = 2;
-                    ctx.setLineDash([6, 4]);
-                    ctx.beginPath();
-                    ctx.moveTo(toCanvasX(pts[0].x), toCanvasY(pts[0].y));
-                    for (let i = 1; i < pts.length; i++) {
-                        ctx.lineTo(toCanvasX(pts[i].x), toCanvasY(pts[i].y));
-                    }
-                    ctx.stroke();
-                    ctx.setLineDash([]);
-                }
-            }
         }
 
         // Always draw the stone at delivery position (preview)
@@ -2745,7 +2710,7 @@
     // Runs curling physics in a background thread so stones
     // keep moving even when the browser tab is hidden.
     // Only used for human online throws. Bot mode, replay,
-    // and trajectory preview stay on the main thread.
+    // stay on the main thread.
     // --------------------------------------------------------
     let physicsWorker = null;
 
@@ -2886,7 +2851,7 @@
     }
 
     // v112a: replayLastShot accepts optional speed and team override
-    // speed: simSpeed value (3.0 = normal 1x, 9.0 = 3x fast)
+    // speed: 1 = real time, normal play = CurlingPhysics.PLAY_SPEED
     // throwerTeam: which team threw (defaults to opponent)
     function replayLastShot(speed, throwerTeam) {
         if (!gameState.lastOpponentShot || !gameState.lastOpponentShotStones || gameState.isReplaying) return;
@@ -2908,7 +2873,7 @@
 
         // Deliver the shot on the snapshot board
         gameState.isReplaying = true;
-        gameState.simSpeed = speed || 9.0; // default 3x for opponent replays
+        gameState.simSpeed = speed || 2 * CurlingPhysics.PLAY_SPEED; // a replay is a quick look back
         refreshShotTools();
 
         // Determine the team that threw
@@ -3019,7 +2984,7 @@
 
         gameState.isReplaying = true;
         gameState.phase = 'delivering';
-        gameState.simSpeed = 3.0; // normal 1x speed for best shot viewing
+        gameState.simSpeed = CurlingPhysics.PLAY_SPEED;
         gameState.currentTeam = team;
         VIEW.followStone = true;
 
@@ -3175,7 +3140,7 @@
             // v114: Online mode — client-side prediction for smooth 60fps rendering.
             // Server's sync_positions corrects drift, throw_result is the final authority.
             } else if (gameState.onlineMode && !gameState.isReplaying) {
-                physicsAccumulator += frameTime * gameState.simSpeed; // 3x speed to match server rate
+                physicsAccumulator += frameTime * gameState.simSpeed; // same rate as the server
 
                 while (physicsAccumulator >= PHYSICS_DT) {
                     const sweep = gameState.isSweeping ? gameState.sweepLevel : 'none';
@@ -3890,7 +3855,7 @@
             sweepLevel: 'none',
             isSweeping: false,
             deliveredStone: null,
-            simSpeed: 3.0,
+            simSpeed: CurlingPhysics.PLAY_SPEED,
             houseZoom: false,
             botMode: preserveBotMode,
             onlineMode: preserveOnlineMode,
