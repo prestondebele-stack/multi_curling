@@ -354,7 +354,7 @@ const CurlingEngine = (() => {
     // --------------------------------------------------------
     // good = share of well-thrown stones; those miss by 15% of the full error
     const SKILL = {
-        easy: { aim: 1.0, weight: 12, good: 0.20 },
+        easy: { aim: 0.6, weight: 7, good: 0.45 },
         medium: { aim: 0.4, weight: 5, good: 0.60 },
         hard: { aim: 0.2, weight: 3, good: 0.75 },
     };
@@ -505,11 +505,12 @@ const CurlingEngine = (() => {
     // SEARCH
     // --------------------------------------------------------
     const LEVELS = {
-        // Easy is for people new to curling: it knows sensible shots, but picks
-        // loosely among them, misses often and never thinks ahead
-        easy: { tries: 2, finalists: 5, replies: 0, pickFrom: 20 },
-        medium: { tries: 8, finalists: 5, replies: 5, pickFrom: 1 },
-        hard: { tries: 12, finalists: 8, replies: 10, pickFrom: 1 },
+        // Easy is for people new to curling: it misses more and never thinks
+        // ahead. It picks among shots about as good as its best one (within
+        // `loose` chance of winning), but plays the last stone properly.
+        easy: { tries: 4, finalists: 5, replies: 0, loose: 0.05 },
+        medium: { tries: 8, finalists: 5, replies: 5, loose: 0 },
+        hard: { tries: 12, finalists: 8, replies: 10, loose: 0 },
     };
 
     // The opponent's best answer, as team 0's chance of winning
@@ -589,7 +590,8 @@ const CurlingEngine = (() => {
             for (const c of list) c.v = 0.75 * (c.sum / c.n + c.nudge) + 0.25 * c.v;
             list.sort((a, b) => b.v - a.v);
         }
-        const pick = list[Math.floor(Math.random() * Math.min(level.pickFrom, list.length))];
+        const close = lastRock ? 1 : list.filter(c => c.v >= list[0].v - level.loose).length;
+        const pick = list[Math.floor(Math.random() * close)];
         return { shot: pick.shot, value: pick.v, ranked: list };
     }
 
