@@ -631,3 +631,43 @@ test('presence: only the game on screen gets the online dot', async () => {
     assert.ok(!yellow.has('opponent_presence'));
     red.close(); again.close(); yellow.close(); host.close();
 });
+
+// ---- v139: saved messages ----
+const messagesIn = async (c, code) => {
+    c.send({ type: 'get_messages', code });
+    return (await c.next('messages', m => m.code === code)).messages;
+};
+
+test('messages: kept with the game, unread until opened, and private to its players', async () => {
+    const { red, yellow, code } = await startMatch();
+    yellow.send({ type: 'leave_current_game' });
+    await yellow.next('game_left');
+    yellow.drop('my_games_changed');
+
+    red.send({ type: 'chat_message', text: 'Nice!' });
+    // Yellow is on the home screen: shown at once, and listed with the game
+    assert.equal((await yellow.next('chat_message')).gameCode, code);
+    await yellow.next('my_games_changed');
+    assert.deepEqual((await myGames(yellow)).find(g => g.gameCode === code).unread, ['Nice!']);
+    assert.deepEqual((await myGames(red)).find(g => g.gameCode === code).unread, []);
+
+    await sleep(1100);
+    red.send({ type: 'chat_message', text: 'Good luck!' });
+    await yellow.next('chat_message');
+    yellow.close();
+    const back = await reopen(yellow); // closed the app, opened it later
+    back.send({ type: 'token_login', token: yellow.token });
+    await back.next('auth_success');
+    assert.deepEqual((await messagesIn(back, code)).map(m => [m.text, m.mine, m.unread]),
+        [['Nice!', false, true], ['Good luck!', false, true]]);
+
+    back.send({ type: 'read_messages', code });
+    assert.ok((await messagesIn(back, code)).every(m => !m.unread));
+    assert.deepEqual((await myGames(back)).find(g => g.gameCode === code).unread, []);
+    assert.ok((await messagesIn(red, code)).every(m => m.mine && !m.unread));
+
+    const stranger = await newUser('nosy');
+    assert.deepEqual(await messagesIn(stranger, code), []);
+    stranger.send({ type: 'read_messages', code });
+    red.close(); back.close(); stranger.close();
+});

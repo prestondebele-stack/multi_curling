@@ -704,6 +704,7 @@
             btn.type = 'button';
             btn.className = 'switch-game-btn' + (wants(g) ? ' my-turn' : '');
             btn.textContent = (g.opponentName || 'Opponent') + (g.isPendingInvite ? ' invited you' : g.isMyTurn ? ' \u00B7 your turn' : '');
+            btn.classList.toggle('has-unread', !!(g.unread && g.unread.length));
             btn.addEventListener('click', () => {
                 btn.disabled = true;
                 if (g.isPendingInvite) { openFromAlert(g.gameCode, true); return; }
@@ -4424,9 +4425,10 @@
     function homeCard(g) {
         const ends = (g.totalEnds || 4) + ' ends';
         const wantsYou = g.isPendingInvite || g.isMyTurn;
+        const message = g.unread && g.unread.length ? `<small class="home-game-message">\u{1F4AC} ${g.unread[g.unread.length - 1]}</small>` : '';
         const card = (title, sub, act, label, x, xLabel) => `<div class="home-game${wantsYou ? ' wants-you' : ''}">
                 <button type="button" class="home-game-main" data-act="${act}" data-code="${g.gameCode}">
-                    <span class="home-game-text"><strong>${title}</strong><small>${sub}</small></span>
+                    <span class="home-game-text"><strong>${title}</strong><small>${sub}</small>${message}</span>
                     <span class="home-game-go">${label}</span>
                 </button>
                 <button type="button" class="home-game-x" data-act="${x}" data-code="${g.gameCode}" aria-label="${xLabel}" title="${xLabel}">\u2715</button>
@@ -4718,16 +4720,60 @@
         const container = document.getElementById('chat-toast-container');
         const toast = document.createElement('div');
         toast.className = 'chat-toast';
-        toast.innerHTML = '<span class="chat-from">' + from + ':</span>' + text;
+        const name = document.createElement('span');
+        name.className = 'chat-from';
+        name.textContent = from + ':';
+        toast.append(name, text);
         container.appendChild(toast);
         setTimeout(() => { toast.remove(); }, 3000);
     }
 
-    // Chat button toggle
+    // v139: The messages of the game on screen. Opening Chat marks them read.
     const chatBtn = document.getElementById('chat-btn');
     const chatPopup = document.getElementById('chat-popup');
+    let chatMessages = [];
+    let chatCode = null;    // the game they belong to
+    let chatSeenId = 0;     // newest unread message already shown as a toast
+
+    const chatOpen = () => chatPopup.style.display !== 'none';
+
+    // On entering a game, and again after every reconnect
+    function loadMessages(code) {
+        if (chatCode !== code) {
+            chatCode = code;
+            chatMessages = [];
+            renderChat();
+        }
+        CurlingNetwork.sendGetMessages(code);
+    }
+
+    function readMessages() {
+        if (!chatMessages.some(m => m.unread) || !CurlingNetwork.sendReadMessages(chatCode)) return;
+        chatMessages.forEach(m => { m.unread = false; });
+        const game = myGamesList.find(g => g.gameCode === chatCode);
+        if (game) game.unread = [];
+    }
+
+    function renderChat() {
+        if (chatOpen()) readMessages();
+        const unread = chatMessages.some(m => m.unread);
+        chatBtn.classList.toggle('has-unread', unread);
+        chatBtn.title = unread ? 'New message' : 'Send a message';
+        const log = document.getElementById('chat-log');
+        log.replaceChildren(...chatMessages.map(m => {
+            const row = document.createElement('div');
+            row.className = 'chat-line' + (m.mine ? ' mine' : '');
+            const when = document.createElement('small');
+            when.textContent = timeAgo(m.at);
+            row.append(m.text, when);
+            return row;
+        }));
+        log.scrollTop = log.scrollHeight;
+    }
+
     chatBtn.addEventListener('click', () => {
-        chatPopup.style.display = chatPopup.style.display === 'none' ? 'flex' : 'none';
+        chatPopup.style.display = chatOpen() ? 'none' : 'flex';
+        renderChat();
     });
     document.addEventListener('click', (e) => {
         if (!chatBtn.contains(e.target) && !chatPopup.contains(e.target)) chatPopup.style.display = 'none';
@@ -4756,7 +4802,15 @@
     document.querySelectorAll('.chat-preset').forEach(btn => {
         btn.addEventListener('click', () => {
             const text = btn.textContent;
-            CurlingNetwork.sendChatMessage(text);
+            if (!CurlingNetwork.sendChatMessage(text)) {
+                showLobbyToast('No connection. Your message was not sent.');
+                return;
+            }
+            chatMessages.push({ text, mine: true, at: new Date().toISOString() });
+            // The server takes one message a second
+            const presets = document.querySelectorAll('.chat-preset');
+            presets.forEach(b => { b.disabled = true; });
+            setTimeout(() => presets.forEach(b => { b.disabled = false; }), 1200);
             const username = localStorage.getItem('curling_username') || 'You';
             showChatToast(text, username);
             chatPopup.style.display = 'none';
@@ -4882,6 +4936,7 @@
             for (const id of ['difficulty-selector', 'ends-selector-local']) document.getElementById(id).classList.add('hidden');
             document.getElementById('chat-btn').style.display = '';
             document.getElementById('sync-btn').style.display = '';
+            loadMessages(gameState.roomCode);
             updateModeUI();
             if (localStorage.getItem('curling_token')) CurlingNetwork.sendGetMyGames();
         }
@@ -5450,8 +5505,23 @@
         });
 
         // ---- CHAT ----
-        CurlingNetwork.onChatMessage((text, from) => {
+        CurlingNetwork.onChatMessage(({ text, from, gameCode }) => {
             showChatToast(text, from);
+            if (!gameState.onlineMode || (gameCode && gameCode !== gameState.roomCode)) return;
+            chatMessages.push({ text, mine: false, unread: true, at: new Date().toISOString() });
+            renderChat();
+        });
+
+        CurlingNetwork.onMessages(({ code, messages }) => {
+            if (code !== chatCode) return;
+            chatMessages = messages;
+            // Sent while we were away: say the latest one, once
+            const latest = messages.filter(m => m.unread).pop();
+            if (latest && latest.id > chatSeenId && !chatOpen() && gameState.onlineMode) {
+                showChatToast(latest.text, gameState.opponentInfo ? gameState.opponentInfo.username : 'Opponent');
+            }
+            if (latest) chatSeenId = Math.max(chatSeenId, latest.id);
+            renderChat();
         });
 
         // ---- AUTH HANDLERS ----

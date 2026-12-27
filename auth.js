@@ -655,6 +655,12 @@ async function getMyGames(userId) {
             ORDER BY g.last_move_at DESC
         `, [userId]);
 
+        // v139: messages not opened yet, newest last
+        const unread = {};
+        const messages = await db.query(
+            'SELECT game_code, text FROM game_messages WHERE to_user_id = $1 AND is_read = FALSE ORDER BY id', [userId]);
+        for (const m of messages.rows) (unread[m.game_code] = unread[m.game_code] || []).push(m.text);
+
         return result.rows.map(row => {
             // v127b: Check if this is a pending invite (user is invited but hasn't joined)
             const isPendingInvite = row.invited_user_id === userId
@@ -681,6 +687,7 @@ async function getMyGames(userId) {
                 totalEnds: row.total_ends,
                 lastMoveAt: row.last_move_at,
                 mode: row.mode || 'async', // v130
+                unread: unread[row.game_code] || [],
             };
         });
     } catch (e) {
@@ -726,6 +733,30 @@ async function joinAsyncGame(gameCode, userId) {
         console.error('Join async game error:', e.message);
         return { error: 'Failed to join game' };
     }
+}
+
+// v139: messages, kept with the game
+async function saveMessage(gameCode, fromUserId, toUserId, text) {
+    await db.query('INSERT INTO game_messages (game_code, from_user_id, to_user_id, text) VALUES ($1, $2, $3, $4)',
+        [gameCode, fromUserId, toUserId, text]);
+}
+
+// The latest messages between this player and their opponent, oldest first
+async function getMessages(gameCode, userId) {
+    const result = await db.query(
+        `SELECT id, from_user_id, text, is_read, created_at FROM game_messages
+         WHERE game_code = $1 AND (from_user_id = $2 OR to_user_id = $2)
+         ORDER BY id DESC LIMIT 30`, [gameCode, userId]);
+    return result.rows.reverse().map(m => ({
+        id: m.id, text: m.text, at: m.created_at,
+        mine: m.from_user_id === userId,
+        unread: m.from_user_id !== userId && !m.is_read,
+    }));
+}
+
+async function markMessagesRead(gameCode, userId) {
+    await db.query('UPDATE game_messages SET is_read = TRUE WHERE game_code = $1 AND to_user_id = $2 AND is_read = FALSE',
+        [gameCode, userId]);
 }
 
 async function forfeitGame(gameCode, forfeitingUserId) {
@@ -779,4 +810,4 @@ async function cancelGame(gameCode, userId) {
     }
 }
 
-module.exports = { register, login, googleLogin, googleRegister, getSession, storeSession, removeSession, gameCodeExists, createLiveGame, getProfile, recordGameResult, getRank, getSecurityQuestion, resetPassword, searchUsers, getLeaderboard, getGameHistory, submitShot, getBestShots, voteShot, persistGameState, loadGameState, getMyGames, createAsyncGame, joinAsyncGame, forfeitGame, cancelGame };
+module.exports = { register, login, googleLogin, googleRegister, getSession, storeSession, removeSession, gameCodeExists, createLiveGame, getProfile, recordGameResult, getRank, getSecurityQuestion, resetPassword, searchUsers, getLeaderboard, getGameHistory, submitShot, getBestShots, voteShot, persistGameState, loadGameState, getMyGames, saveMessage, getMessages, markMessagesRead, createAsyncGame, joinAsyncGame, forfeitGame, cancelGame };
