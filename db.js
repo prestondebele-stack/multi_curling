@@ -17,8 +17,17 @@ function init() {
     // Test mode: in-memory Postgres emulator (dev dependency) so the full
     // persistence path can be exercised without a real database.
     if (connectionString === 'pg-mem') {
-        const { newDb } = require('pg-mem');
+        const { newDb, DataType } = require('pg-mem');
         const mem = newDb();
+        // pg-mem has no date_trunc; Shot of the Week needs the 'week' form
+        const weekStart = (unit, d) => {
+            const day = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+            day.setUTCDate(day.getUTCDate() - (day.getUTCDay() + 6) % 7);
+            return day;
+        };
+        for (const type of [DataType.timestamp, DataType.timestamptz]) {
+            mem.public.registerFunction({ name: 'date_trunc', args: [DataType.text, type], returns: type, implementation: weekStart });
+        }
         const adapter = mem.adapters.createPg();
         pool = new adapter.Pool();
         console.log('Using in-memory pg-mem database (test mode)');
@@ -174,6 +183,9 @@ async function initSchema() {
 
         // v130: Live games are persisted too (mode='live'), state version for
         // client resync, and reminder bookkeeping (at most one per day).
+        // v136: either player can nominate a shot; the same shot counts once
+        await pool.query(`ALTER TABLE shot_submissions ADD COLUMN IF NOT EXISTS nominated_by INTEGER DEFAULT NULL;`);
+        await pool.query(`ALTER TABLE shot_submissions ADD COLUMN IF NOT EXISTS shot_key VARCHAR(80) DEFAULT NULL;`);
         await pool.query(`ALTER TABLE async_games ADD COLUMN IF NOT EXISTS mode VARCHAR(10) DEFAULT 'async';`);
         await pool.query(`ALTER TABLE async_games ADD COLUMN IF NOT EXISTS seq INTEGER DEFAULT 0;`);
         await pool.query(`ALTER TABLE async_games ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMP DEFAULT NULL;`);

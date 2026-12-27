@@ -333,6 +333,10 @@ function hydrateRoom(gameCode) {
             seq: row.seq || 0,
         });
         if (room.state.phase === 'finished') room.resultRecorded = true;
+        // Not stored: stones alternate within an end, so the last thrower is the other team
+        if (room.state.lastThrowParams) {
+            room.state.lastThrowerTeam = room.state.currentTeam === 'red' ? 'yellow' : 'red';
+        }
         rooms.set(gameCode, room);
         // v130: The server restarted in the middle of a throw — re-run it from the
         // stored delivery so the game continues instead of losing the stone.
@@ -455,6 +459,17 @@ function bumpSeq(room) {
     return room.state.seq;
 }
 
+function lastShotFields(room) {
+    const s = room.state;
+    // Mid-throw, clients need the stone being thrown now
+    const shot = s.throwInProgress ? null : getLastShot(room);
+    return {
+        lastThrowParams: shot ? shot.throwParams : s.lastThrowParams,
+        lastPreThrowStones: shot ? shot.preThrowStones : s.lastPreThrowStones,
+        lastThrowerTeam: (shot ? shot.team : s.lastThrowerTeam) || null,
+    };
+}
+
 function buildSnapshot(room, idx) {
     const s = room.state;
     return {
@@ -475,9 +490,7 @@ function buildSnapshot(room, idx) {
         liveStones: s.throwInProgress && s.liveStones
             ? s.liveStones.map(st => ({ team: st.team, x: st.x, y: st.y, angle: st.angle, active: st.active, moving: st.moving }))
             : null,
-        lastThrowParams: s.lastThrowParams,
-        lastPreThrowStones: s.lastPreThrowStones,
-        lastThrowerTeam: s.lastThrowerTeam || null,
+        ...lastShotFields(room),
         mode: room.isAsync ? 'async' : 'live',
         persisted: !!room.persisted, // v132: can be left and resumed from My Games
         opponentOnline: idx === 0 || idx === 1 ? isOpen(room.players[1 - idx]) : undefined,
@@ -844,6 +857,7 @@ const S_HOUSE = CurlingPhysics.HOUSE;
 
 // Initialize room game state for a new end or game start
 function initRoomGameState(room) {
+    room.lastShot = null;
     room.state.settledStones = [];
     room.state.redThrown = 0;
     room.state.yellowThrown = 0;
@@ -1179,6 +1193,11 @@ function onThrowSettled(room, team, throwParams, preThrowStones, result, throwSe
         return;
     }
 
+    room.lastShot = {
+        throwParams: { ...throwParams, sweepTimeline: s.sweepTimeline || [] },
+        preThrowStones, finalStones: result.stones, team,
+    };
+
     // Core state transition — kept small so it cannot half-apply
     s.settledStones = result.stones;
     s.throwInProgress = false;
@@ -1504,6 +1523,23 @@ function send(ws, data) {
     }
 }
 
+// v136: Online games need an account, so a player can always get back in
+function requireLogin(ws) {
+    if (!db.isAvailable() || playerSessions.get(ws)) return true;
+    send(ws, { type: 'auth_error', error: 'Not logged in' });
+    return false;
+}
+
+// The last stone thrown in a room, whichever player threw it. room.lastShot
+// also covers the moments after an end is scored; after a server restart it is
+// rebuilt from the saved game.
+function getLastShot(room) {
+    if (room.lastShot) return room.lastShot;
+    const s = room.state;
+    if (s.throwInProgress || !s.lastThrowParams || !s.lastPreThrowStones || !s.lastThrowerTeam) return null;
+    return { throwParams: s.lastThrowParams, preThrowStones: s.lastPreThrowStones, finalStones: s.settledStones, team: s.lastThrowerTeam };
+}
+
 async function handleMessage(ws, message) {
     let data;
     try {
@@ -1604,7 +1640,14 @@ async function handleMessage(ws, message) {
         }
 
         case 'token_login': {
-            const session = await auth.getSession(data.token);
+            let session;
+            try {
+                session = await auth.getSession(data.token);
+            } catch (e) {
+                console.error('Token login error:', e.message);
+                send(ws, { type: 'game_error', error: 'Could not sign you in just now. Please try again.' });
+                break;
+            }
             if (!session) {
                 send(ws, { type: 'auth_error', error: 'Session expired' });
             } else {
@@ -1670,8 +1713,15 @@ async function handleMessage(ws, message) {
         case 'submit_shot': {
             const session = playerSessions.get(ws);
             if (!session || !db.isAvailable()) { send(ws, { type: 'shot_submit_result', error: 'Not logged in' }); break; }
+            // v136: The shot comes from the server's own record, never the client
+            const shotRoom = rooms.get(playerRooms.get(ws));
+            const shot = shotRoom && getPlayerIndex(shotRoom, ws) !== -1 ? getLastShot(shotRoom) : null;
+            if (!shot) { send(ws, { type: 'shot_submit_result', error: 'No shot yet' }); break; }
             try {
-                const result = await auth.submitShot(session.userId, data.throwParams, data.preThrowStones, data.finalStones, data.throwerTeam);
+                const { aim, weight, spinDir, spinAmount } = shot.throwParams;
+                const shotKey = [shotRoom.code, shot.team, aim, weight, spinDir, spinAmount].join(':').slice(0, 80);
+                const throwerId = seatUserId(shotRoom, idxOf(shot.team)) || session.userId;
+                const result = await auth.submitShot(throwerId, shot.throwParams, shot.preThrowStones, shot.finalStones, shot.team, session.userId, shotKey);
                 send(ws, { type: 'shot_submit_result', ...result });
             } catch (e) {
                 console.error('Submit shot error:', e.message);
@@ -1736,7 +1786,7 @@ async function handleMessage(ws, message) {
                 console.log(`[ASYNC] Created game ${gameCode} by ${session.username} (${totalEnds} ends)`);
             } catch (e) {
                 console.error('Create async game error:', e.message);
-                send(ws, { type: 'auth_error', error: 'Failed to create game' });
+                send(ws, { type: 'game_error', error: 'Failed to create game' });
             }
             break;
         }
@@ -1749,7 +1799,10 @@ async function handleMessage(ws, message) {
             const gameCode = (data.code || '').toUpperCase();
             let session = playerSessions.get(ws);
             if (!session && data.authToken) {
-                session = await auth.getSession(data.authToken);
+                session = await auth.getSession(data.authToken).catch((e) => {
+                    console.error('Rejoin session error:', e.message);
+                    return null; // the seat token below may still do
+                });
                 if (session) {
                     playerSessions.set(ws, session);
                     onlineUsers.set(session.userId, ws);
@@ -1792,10 +1845,10 @@ async function handleMessage(ws, message) {
             const gameCode = (data.code || '').toUpperCase();
             try {
                 const result = await attachJoinerToAsyncGame(ws, session, gameCode);
-                if (result.error) send(ws, { type: 'auth_error', error: result.error });
+                if (result.error) send(ws, { type: 'game_error', error: result.error });
             } catch (e) {
                 console.error('Join async game error:', e.message);
-                send(ws, { type: 'auth_error', error: 'Failed to join game' });
+                send(ws, { type: 'game_error', error: 'Failed to join game' });
             }
             break;
         }
@@ -1819,7 +1872,7 @@ async function handleMessage(ws, message) {
             try {
                 const result = await auth.cancelGame(cancelCode, session.userId);
                 if (result.error) {
-                    send(ws, { type: 'auth_error', error: result.error });
+                    send(ws, { type: 'game_error', error: result.error });
                     break;
                 }
                 // Clean up room from memory if it exists
@@ -1832,7 +1885,7 @@ async function handleMessage(ws, message) {
                 console.log(`[ASYNC] ${session.username} cancelled waiting game ${cancelCode}`);
             } catch (e) {
                 console.error('Cancel game error:', e.message);
-                send(ws, { type: 'auth_error', error: 'Failed to cancel game' });
+                send(ws, { type: 'game_error', error: 'Failed to cancel game' });
             }
             break;
         }
@@ -1848,14 +1901,14 @@ async function handleMessage(ws, message) {
                     [declineCode, session.userId]
                 );
                 if (result.rows.length === 0) {
-                    send(ws, { type: 'auth_error', error: 'Invite not found' });
+                    send(ws, { type: 'game_error', error: 'Invite not found' });
                     break;
                 }
                 send(ws, { type: 'invite_declined' });
                 console.log(`[ASYNC] ${session.username} declined invite for game ${declineCode}`);
             } catch (e) {
                 console.error('Decline invite error:', e.message);
-                send(ws, { type: 'auth_error', error: 'Failed to decline invite' });
+                send(ws, { type: 'game_error', error: 'Failed to decline invite' });
             }
             break;
         }
@@ -1868,7 +1921,7 @@ async function handleMessage(ws, message) {
             try {
                 const result = await auth.forfeitGame(gameCode, session.userId);
                 if (result.error) {
-                    send(ws, { type: 'auth_error', error: result.error });
+                    send(ws, { type: 'game_error', error: result.error });
                     break;
                 }
 
@@ -1900,7 +1953,7 @@ async function handleMessage(ws, message) {
                 console.log(`[ASYNC] ${session.username} forfeited game ${gameCode}`);
             } catch (e) {
                 console.error('Forfeit game error:', e.message);
-                send(ws, { type: 'auth_error', error: 'Failed to forfeit game' });
+                send(ws, { type: 'game_error', error: 'Failed to forfeit game' });
             }
             break;
         }
@@ -2374,12 +2427,14 @@ async function handleMessage(ws, message) {
 
         // ---- LOBBY ----
         case 'create_room': {
+            if (!requireLogin(ws)) break;
             const room = createRoom(ws, data.totalEnds, await generateUniqueCode());
             send(ws, { type: 'room_created', code: room.code });
             break;
         }
 
         case 'join_room': {
+            if (!requireLogin(ws)) break;
             const code = (data.code || '').toUpperCase();
             const result = joinRoom(code, ws);
             if (result.error) {
@@ -2392,7 +2447,7 @@ async function handleMessage(ws, message) {
                             if (row && row.phase === 'waiting') {
                                 const r = await attachJoinerToAsyncGame(ws, session, code);
                                 if (!r.error) break;
-                                send(ws, { type: 'auth_error', error: r.error });
+                                send(ws, { type: 'game_error', error: r.error });
                                 break;
                             }
                             if (row && (row.red_user_id === session.userId || row.yellow_user_id === session.userId)) {
@@ -2421,6 +2476,7 @@ async function handleMessage(ws, message) {
         }
 
         case 'join_queue': {
+            if (!requireLogin(ws)) break;
             removeFromQueue(ws);
             matchmakingQueue.push(ws);
             send(ws, { type: 'queue_waiting' });
@@ -2567,6 +2623,8 @@ async function handleMessage(ws, message) {
         case 'chat_message': {
             const allowedMessages = ['Good shot!', 'Nice!', 'Good game!', 'Good luck!', 'Thanks!'];
             if (!allowedMessages.includes(data.text)) break;
+            if (Date.now() - (ws.lastChatAt || 0) < 1000) break; // no flooding
+            ws.lastChatAt = Date.now();
             const code = playerRooms.get(ws);
             if (!code) break;
             const room = rooms.get(code);
@@ -2574,6 +2632,11 @@ async function handleMessage(ws, message) {
             const opponent = getOpponent(room, ws);
             const session = playerSessions.get(ws);
             send(opponent, { type: 'chat_message', text: data.text, from: session ? session.username : 'Opponent' });
+            // v136: Away? Then the message arrives as a notification
+            const oppIdx = 1 - getPlayerIndex(room, ws);
+            if (session && (oppIdx === 0 || oppIdx === 1) && !isSeatActive(room, oppIdx)) {
+                sendPushNotification(seatUserId(room, oppIdx), session.username, data.text, { gameCode: room.code, kind: 'chat' });
+            }
             break;
         }
 

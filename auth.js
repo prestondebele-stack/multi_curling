@@ -62,17 +62,19 @@ async function register(username, password, country, securityQuestion, securityA
     if (!password || password.length < 4) {
         return { error: 'Password must be at least 4 characters' };
     }
-    if (!securityQuestion || !securityAnswer || securityAnswer.trim().length === 0) {
-        return { error: 'Security question and answer required' };
+    // v136: password recovery is optional, but needs both halves
+    const answer = String(securityAnswer || '').trim();
+    if (!!securityQuestion !== !!answer) {
+        return { error: 'Password recovery needs both a question and an answer' };
     }
 
     const hash = await bcrypt.hash(password, 10);
-    const answerHash = await bcrypt.hash(securityAnswer.trim().toLowerCase(), 10);
+    const answerHash = answer ? await bcrypt.hash(answer.toLowerCase(), 10) : '';
 
     try {
         const result = await db.query(
             'INSERT INTO users (username, password_hash, country, security_question, security_answer_hash, first_name, last_name) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, username',
-            [username.toLowerCase(), hash, country || '', securityQuestion, answerHash, (firstName || '').trim().substring(0, 30), (lastName || '').trim().substring(0, 30)]
+            [username.toLowerCase(), hash, country || '', securityQuestion || '', answerHash, (firstName || '').trim().substring(0, 30), (lastName || '').trim().substring(0, 30)]
         );
 
         const user = result.rows[0];
@@ -196,26 +198,23 @@ async function storeSession(token, session) {
     }
 }
 
+// Returns null only when the token really is unknown or expired. A database
+// error throws, so a hiccup is never mistaken for "signed out".
 async function getSession(token) {
     if (!token || typeof token !== 'string') return null;
     const cached = sessions.get(token);
     if (cached) return cached;
     if (!db.isAvailable()) return null;
-    try {
-        const result = await db.query(
-            `SELECT user_id, username FROM sessions
-             WHERE token = $1 AND last_used_at > NOW() - INTERVAL '${SESSION_MAX_AGE_DAYS} days'`,
-            [token]
-        );
-        if (result.rows.length === 0) return null;
-        const session = { userId: result.rows[0].user_id, username: result.rows[0].username };
-        sessions.set(token, session);
-        db.query('UPDATE sessions SET last_used_at = NOW() WHERE token = $1', [token]).catch(() => { });
-        return session;
-    } catch (e) {
-        console.error('Get session error:', e.message);
-        return null;
-    }
+    const result = await db.query(
+        `SELECT user_id, username FROM sessions
+         WHERE token = $1 AND last_used_at > NOW() - INTERVAL '${SESSION_MAX_AGE_DAYS} days'`,
+        [token]
+    );
+    if (result.rows.length === 0) return null;
+    const session = { userId: result.rows[0].user_id, username: result.rows[0].username };
+    sessions.set(token, session);
+    db.query('UPDATE sessions SET last_used_at = NOW() WHERE token = $1', [token]).catch(() => { });
+    return session;
 }
 
 function removeSession(token) {
@@ -461,19 +460,22 @@ async function getGameHistory(userId, limit = 20) {
     }
 }
 
-async function submitShot(userId, throwParams, preThrowStones, finalStones, throwerTeam) {
+// userId: who threw it (gets the credit). nominatedBy: who put it forward.
+async function submitShot(userId, throwParams, preThrowStones, finalStones, throwerTeam, nominatedBy, shotKey) {
     if (!db.isAvailable()) return { error: 'Not available' };
     try {
+        const dup = await db.query('SELECT id FROM shot_submissions WHERE shot_key = $1', [shotKey]);
+        if (dup.rows.length > 0) return { success: true, already: true, shotId: dup.rows[0].id };
         const countResult = await db.query(
-            "SELECT COUNT(*) AS cnt FROM shot_submissions WHERE user_id = $1 AND week_start = DATE_TRUNC('week', NOW())::DATE",
-            [userId]
+            "SELECT COUNT(*) AS cnt FROM shot_submissions WHERE nominated_by = $1 AND week_start = DATE_TRUNC('week', NOW())::DATE",
+            [nominatedBy]
         );
         if (parseInt(countResult.rows[0].cnt) >= 3) {
-            return { error: 'Max 3 shots per week' };
+            return { error: 'Max 3 a week' };
         }
         const result = await db.query(
-            "INSERT INTO shot_submissions (user_id, throw_params, pre_throw_stones, final_stones, thrower_team, week_start) VALUES ($1, $2, $3, $4, $5, DATE_TRUNC('week', NOW())::DATE) RETURNING id",
-            [userId, JSON.stringify(throwParams), JSON.stringify(preThrowStones), JSON.stringify(finalStones), throwerTeam]
+            "INSERT INTO shot_submissions (user_id, throw_params, pre_throw_stones, final_stones, thrower_team, week_start, nominated_by, shot_key) VALUES ($1, $2, $3, $4, $5, DATE_TRUNC('week', NOW())::DATE, $6, $7) RETURNING id",
+            [userId, JSON.stringify(throwParams), JSON.stringify(preThrowStones), JSON.stringify(finalStones), throwerTeam, nominatedBy, shotKey]
         );
         return { success: true, shotId: result.rows[0].id };
     } catch (e) {
@@ -489,9 +491,10 @@ async function getBestShots(userId) {
             `SELECT s.id, s.throw_params, s.pre_throw_stones, s.final_stones, s.thrower_team,
                     s.vote_count, s.submitted_at, s.user_id,
                     u.username, u.rating,
-                    EXISTS(SELECT 1 FROM shot_votes v WHERE v.shot_id = s.id AND v.user_id = $1) AS has_voted
+                    v.id IS NOT NULL AS has_voted
              FROM shot_submissions s
              JOIN users u ON u.id = s.user_id
+             LEFT JOIN shot_votes v ON v.shot_id = s.id AND v.user_id = $1
              WHERE s.week_start = DATE_TRUNC('week', NOW())::DATE
              ORDER BY s.vote_count DESC, s.submitted_at ASC
              LIMIT 50`,

@@ -41,12 +41,12 @@
                     <button id="welcome-1p" class="welcome-btn">
                         <span class="welcome-btn-icon">🤖</span>
                         <span class="welcome-btn-label">1 Player</span>
-                        <span class="welcome-btn-desc">Play vs AI</span>
+                        <span class="welcome-btn-desc" id="welcome-1p-desc">Play vs AI</span>
                     </button>
                     <button id="welcome-2p" class="welcome-btn">
                         <span class="welcome-btn-icon">👥</span>
                         <span class="welcome-btn-label">2 Player</span>
-                        <span class="welcome-btn-desc">Pass & Play</span>
+                        <span class="welcome-btn-desc" id="welcome-2p-desc">Pass & Play</span>
                     </button>
                     <button id="welcome-online" class="welcome-btn welcome-btn-primary">
                         <span class="welcome-btn-icon">🌐</span>
@@ -60,36 +60,6 @@
         </div>
 
         <div id="ui-overlay">
-            <div id="settings-wrapper">
-                <button id="exit-game-btn" type="button">&#9664; <span id="exit-game-label">Menu</span></button>
-                <span id="settings-label">Choose Opponent Settings</span>
-                <button id="settings-toggle" title="Game Settings">&#9881;</button>
-                <div id="settings-dropdown">
-                    <div id="mode-selector">
-                        <button id="mode-1p" class="mode-btn active">1 Player</button>
-                        <button id="mode-2p" class="mode-btn">2 Player</button>
-                        <button id="mode-online" class="mode-btn">Online</button>
-                    </div>
-                    <div id="difficulty-selector">
-                        <button id="diff-easy" class="diff-btn">Easy</button>
-                        <button id="diff-medium" class="diff-btn active">Medium</button>
-                        <button id="diff-hard" class="diff-btn">Hard</button>
-                    </div>
-                    <div id="ends-selector-local">
-                        <span class="ends-label">Ends</span>
-                        <button class="ends-local-btn active" data-ends="4">4</button>
-                        <button class="ends-local-btn" data-ends="6">6</button>
-                        <button class="ends-local-btn" data-ends="8">8</button>
-                        <button class="ends-local-btn" data-ends="10">10</button>
-                    </div>
-                    <label id="split-setting"><span>Split timer</span><input type="checkbox" id="split-toggle" checked></label>
-                    <label id="line-bar-setting"><span>Throw timing bar</span><input type="checkbox" id="line-bar-toggle" checked></label>
-                    <button class="turn-alerts-btn settings-alerts-btn" style="display:none;">&#128276; Turn on turn alerts</button>
-                    <div id="app-version"></div>
-                </div>
-            </div>
-            <!-- v132: one-tap jump to your other games -->
-            <div id="game-switcher" role="group" aria-label="Your other games"></div>
             <div id="scoreboard">
                 <div class="team-score" id="team-red-score">
                     <div class="team-dot red-dot"></div>
@@ -158,11 +128,25 @@
                     <button id="zoom-btn" title="Zoom to house">&#128269;</button>
                     <button id="throw-btn">THROW</button>
                     <button id="sweep-toggle-btn" style="display:none;">SWEEP</button>
-                    <button id="chat-btn" title="Quick Chat" style="display:none;">&#128172;</button>
-                    <button id="replay-btn" title="Replay Last Shot" style="display:none;">&#9654; Replay</button>
-                    <button id="submit-shot-btn" title="Submit for Best Shot" style="display:none;">&#11088; Submit</button>
-                    <button id="skip-replay-btn" title="Skip Replay" style="display:none;">&#9193; Skip</button>
-                    <button id="sync-btn" title="Sync Game" style="display:none;">&#8635;</button>
+                </div>
+            </div>
+            <div id="instructions">
+                <p><strong>Controls:</strong> Adjust aim, spin, rotation, weight &amp; sweep. Tap THROW to deliver.</p>
+                <p><strong>Local:</strong> Hold <kbd>SPACE</kbd> or tap &amp; hold <strong>SWEEP</strong> during travel.</p>
+                <p><strong>Online:</strong> Hold <strong>SWEEP</strong> while your stone travels.</p>
+            </div>
+            <!-- v136: everything that isn't throwing lives at the bottom -->
+            <!-- v132: one-tap jump to your other games -->
+            <div id="game-switcher" role="group" aria-label="Your other games"></div>
+            <div id="settings-wrapper">
+                <button id="exit-game-btn" type="button">&#9664;&#65038;<span id="exit-game-label">Menu</span></button>
+                <!-- v136: outside the controls panel, so these work on either player's turn -->
+                <div id="game-tools">
+                    <button id="chat-btn" type="button" title="Send a message" style="display:none;">&#128172;<span>Chat</span></button>
+                    <button id="replay-btn" type="button" title="Replay the last shot" style="display:none;">&#9654;&#65038;<span>Replay</span></button>
+                    <button id="submit-shot-btn" type="button" title="Nominate the last shot for Shot of the Week" style="display:none;">&#11088;<span>Nominate</span></button>
+                    <button id="skip-replay-btn" type="button" title="Skip the replay" style="display:none;">&#9193;<span>Skip</span></button>
+                    <button id="sync-btn" type="button" title="Refresh the game" style="display:none;">&#8635;<span>Sync</span></button>
                 </div>
                 <div id="chat-popup" style="display:none;">
                     <button class="chat-preset">Good shot!</button>
@@ -171,11 +155,31 @@
                     <button class="chat-preset">Good luck!</button>
                     <button class="chat-preset">Thanks!</button>
                 </div>
-            </div>
-            <div id="instructions">
-                <p><strong>Controls:</strong> Adjust aim, spin, rotation, weight &amp; sweep. Tap THROW to deliver.</p>
-                <p><strong>Local:</strong> Hold <kbd>SPACE</kbd> or tap &amp; hold <strong>SWEEP</strong> during travel.</p>
-                <p><strong>Online:</strong> Pre-select sweep level before throwing.</p>
+                <button id="settings-toggle" type="button" title="Game Settings">&#9881;&#65038;<span>Settings</span></button>
+                <div id="settings-dropdown">
+                    <div id="mode-selector">
+                        <button id="mode-1p" class="mode-btn active">1 Player</button>
+                        <button id="mode-2p" class="mode-btn">2 Player</button>
+                        <button id="mode-online" class="mode-btn">Online</button>
+                    </div>
+                    <div id="difficulty-selector">
+                        <button id="diff-easy" class="diff-btn">Easy</button>
+                        <button id="diff-medium" class="diff-btn active">Medium</button>
+                        <button id="diff-hard" class="diff-btn">Hard</button>
+                    </div>
+                    <div id="ends-selector-local">
+                        <span class="ends-label">Ends</span>
+                        <button class="ends-local-btn active" data-ends="4">4</button>
+                        <button class="ends-local-btn" data-ends="6">6</button>
+                        <button class="ends-local-btn" data-ends="8">8</button>
+                        <button class="ends-local-btn" data-ends="10">10</button>
+                    </div>
+                    <button id="local-new-game" type="button">Start a new game</button>
+                    <label id="split-setting"><span>Split timer</span><input type="checkbox" id="split-toggle" checked></label>
+                    <label id="line-bar-setting"><span>Throw timing bar</span><input type="checkbox" id="line-bar-toggle" checked></label>
+                    <button class="turn-alerts-btn settings-alerts-btn" style="display:none;">&#128276; Turn on turn alerts</button>
+                    <div id="app-version"></div>
+                </div>
             </div>
         </div>
         <div id="bot-thinking" style="display:none;">
@@ -189,6 +193,10 @@
             <button id="new-game-btn">New Game</button>
             <button id="rematch-btn" style="display:none;">Rematch</button>
             <button id="leave-btn" style="display:none;">Leave</button>
+            <div id="gameover-tools" style="display:none;">
+                <button id="gameover-replay" type="button">&#9654;&#65038; Watch last shot</button>
+                <button id="gameover-nominate" type="button">&#11088; Nominate last shot</button>
+            </div>
             <button id="gameover-copy-logs" style="display:none;">&#128203; Copy Debug Logs</button>
         </div>
         <div id="lobby-screen" style="display:none;">
@@ -200,11 +208,11 @@
                 <div id="auth-panel" style="display:none;">
                     <div id="join-invite-banner" style="display:none;">
                         🎯 You've been invited to a curling game!<br>
-                        <small>Login, register, or play as guest to join.</small>
+                        <small>Pick a username and password and you're in. The game is saved to your account.</small>
                     </div>
                     <div id="auth-tabs">
-                        <button id="auth-login-tab" class="auth-tab active">Login</button>
-                        <button id="auth-register-tab" class="auth-tab">Register</button>
+                        <button id="auth-login-tab" class="auth-tab active">Log in</button>
+                        <button id="auth-register-tab" class="auth-tab">Sign up</button>
                     </div>
                     <div id="google-signin-section" style="display:none;">
                         <div id="google-btn-container"></div>
@@ -232,12 +240,12 @@
                         <a href="#" id="recovery-back-link">Back to Login</a>
                     </div>
                     <div id="auth-register-form" style="display:none;">
-                        <div id="reg-name-row">
-                            <input type="text" id="reg-first-name" placeholder="First Name" maxlength="30" autocomplete="given-name">
-                            <input type="text" id="reg-last-name" placeholder="Last Name" maxlength="30" autocomplete="family-name">
-                        </div>
-                        <input type="text" id="reg-username" placeholder="Username" maxlength="20" autocomplete="off">
-                        <input type="password" id="reg-password" placeholder="Password (4+ chars)" maxlength="32" autocomplete="new-password">
+                        <input type="text" id="reg-username" placeholder="Username" maxlength="20" autocomplete="username" autocapitalize="none">
+                        <input type="password" id="reg-password" placeholder="Password (4+ characters)" maxlength="32" autocomplete="new-password">
+                        <button id="auth-register-btn" class="lobby-btn">Sign up and play</button>
+                        <details id="reg-more">
+                            <summary>Add password recovery or your name (optional)</summary>
+                            <p>If you forget your password, a recovery question is the only way to reset it.</p>
                         <select id="reg-country">
                             <option value="">Country (optional)</option>
                             <option value="US">United States</option>
@@ -264,6 +272,7 @@
                             <option value="CZ">Czech Republic</option>
                             <option value="SC">Scotland</option>
                         </select>
+                        <!-- recovery -->
                         <select id="reg-security-question">
                             <option value="">Security Question (for recovery)</option>
                             <option value="What was the name of your first pet?">What was the name of your first pet?</option>
@@ -273,7 +282,11 @@
                             <option value="What was your childhood nickname?">What was your childhood nickname?</option>
                         </select>
                         <input type="text" id="reg-security-answer" placeholder="Security Answer" maxlength="50" autocomplete="off">
-                        <button id="auth-register-btn" class="lobby-btn">Register</button>
+                            <div id="reg-name-row">
+                                <input type="text" id="reg-first-name" placeholder="First Name" maxlength="30" autocomplete="given-name">
+                                <input type="text" id="reg-last-name" placeholder="Last Name" maxlength="30" autocomplete="family-name">
+                            </div>
+                        </details>
                     </div>
                     <div id="google-username-form" style="display:none;">
                         <p class="google-welcome-text">Welcome! Choose a username:</p>
@@ -307,7 +320,7 @@
                         <button id="google-username-submit" class="lobby-btn">Continue</button>
                     </div>
                     <p id="auth-error" class="lobby-error" style="display:none;"></p>
-                    <button id="auth-skip" class="lobby-btn secondary">Play as Guest</button>
+                    <button id="auth-skip" class="lobby-btn secondary">Back</button>
                 </div>
 
                 <!-- User info bar (shown when logged in) -->

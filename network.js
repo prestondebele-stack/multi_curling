@@ -137,6 +137,7 @@ const CurlingNetwork = (() => {
         onReconnectFailed: null,
         onAuthSuccess: null,
         onAuthError: null,
+        onGameError: null,
         onProfileData: null,
         onRatingUpdate: null,
         onSecurityQuestion: null,
@@ -449,6 +450,10 @@ const CurlingNetwork = (() => {
                     username: data.username,
                     rank: data.rank || null,
                 });
+                break;
+
+            case 'game_error':
+                if (callbacks.onGameError) callbacks.onGameError({ error: data.error });
                 break;
 
             case 'auth_error':
@@ -894,7 +899,7 @@ const CurlingNetwork = (() => {
         sendPushUnsubscribe(endpoint) { send({ type: 'push_unsubscribe', endpoint }); },
 
         // Best Shots
-        sendSubmitShot(throwParams, preThrowStones, finalStones, throwerTeam) { send({ type: 'submit_shot', throwParams, preThrowStones, finalStones, throwerTeam }); },
+        sendSubmitShot() { send({ type: 'submit_shot' }); }, // the server knows the last shot
         sendGetBestShots() { send({ type: 'get_best_shots' }); },
         sendVoteShot(shotId) { send({ type: 'vote_shot', shotId }); },
 
@@ -953,6 +958,7 @@ const CurlingNetwork = (() => {
         onReconnectFailed(cb) { callbacks.onReconnectFailed = cb; },
         onAuthSuccess(cb) { callbacks.onAuthSuccess = cb; },
         onAuthError(cb) { callbacks.onAuthError = cb; },
+        onGameError(cb) { callbacks.onGameError = cb; },
         onProfileData(cb) { callbacks.onProfileData = cb; },
         onLeaderboard(cb) { callbacks.onLeaderboard = cb; },
         onGameHistory(cb) { callbacks.onGameHistory = cb; },

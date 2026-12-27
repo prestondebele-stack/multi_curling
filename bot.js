@@ -39,7 +39,13 @@ const CurlingBot = (() => {
         (function slice() {
             const until = performance.now() + SLICE_MS;
             let r;
-            do { r = search.next(); } while (!r.done && performance.now() < until);
+            try {
+                do { r = search.next(); } while (!r.done && performance.now() < until);
+            } catch (e) {
+                // Never leave the player waiting: throw a plain draw instead
+                console.error('[Bot] thinking failed:', e);
+                r = { done: true, value: { shot: { name: 'draw', aim: 0, weight: 32, spin: 1, turns: 2.5 } } };
+            }
             if (r.done) done(r.value.shot, performance.now() - started);
             else setTimeout(slice, 0);
         })();

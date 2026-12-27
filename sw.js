@@ -1,5 +1,5 @@
 // Service Worker for Online Curling PWA
-const CACHE_NAME = 'curling-v135';
+const CACHE_NAME = 'curling-v136';
 const ASSETS = [
     './',
     './index.html',
@@ -127,7 +127,8 @@ self.addEventListener('push', (event) => {
             icon: './icon-192.png',
             badge: './badge-72.png',
             // One notification per game; a newer turn replaces the older one
-            tag: gameCode ? `game-${gameCode}` : 'curling',
+            // (messages get their own, so they never replace a turn alert)
+            tag: gameCode ? `${data.kind === 'chat' ? 'chat' : 'game'}-${gameCode}` : 'curling',
             renotify: true,
             requireInteraction: false,
             vibrate: [200, 100, 200],
