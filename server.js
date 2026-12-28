@@ -2643,13 +2643,52 @@ async function handleMessage(ws, message) {
             if (!code) break;
             const room = rooms.get(code);
             if (!room) break;
-            const opponent = getOpponent(room, ws);
             const session = playerSessions.get(ws);
-            send(opponent, { type: 'chat_message', text: data.text, from: session ? session.username : 'Opponent' });
+            const myIdx = getPlayerIndex(room, ws);
+            if (myIdx === -1) break;
+            const oppIdx = 1 - myIdx;
+            const oppUserId = seatUserId(room, oppIdx);
+            // v139: Saved first, so it is there whenever they look
+            if (session && oppUserId && db.isAvailable()) {
+                try {
+                    await auth.saveMessage(code, session.userId, oppUserId, data.text);
+                } catch (e) {
+                    console.error('Save message error:', e.message);
+                }
+            }
+            // In this game, in another one or on the home screen: they see it now
+            const inGame = room.players[oppIdx];
+            const opponent = isOpen(inGame) ? inGame : onlineUsers.get(oppUserId);
+            send(opponent, { type: 'chat_message', text: data.text, from: session ? session.username : 'Opponent', gameCode: code });
+            if (opponent !== inGame) send(opponent, { type: 'my_games_changed' });
             // v136: Away? Then the message arrives as a notification
-            const oppIdx = 1 - getPlayerIndex(room, ws);
-            if (session && (oppIdx === 0 || oppIdx === 1) && !isSeatActive(room, oppIdx)) {
-                sendPushNotification(seatUserId(room, oppIdx), session.username, data.text, { gameCode: room.code, kind: 'chat' });
+            if (session && !isSeatActive(room, oppIdx)) {
+                sendPushNotification(oppUserId, session.username, data.text, { gameCode: room.code, kind: 'chat' });
+            }
+            break;
+        }
+
+        // v139: Who sent this link? Asked before the friend has an account.
+        case 'get_invite': {
+            const code = String(data.code || '').toUpperCase();
+            if (!db.isAvailable()) break;
+            const game = await auth.loadGameState(code);
+            // Only an open invite tells a name
+            const host = game && game.phase === 'waiting' ? await auth.getProfile(game.red_user_id) : null;
+            send(ws, { type: 'invite_info', code, found: !!game, from: host ? host.username : null });
+            break;
+        }
+
+        case 'get_messages':
+        case 'read_messages': {
+            const session = playerSessions.get(ws);
+            if (!session || !db.isAvailable()) break;
+            const code = String(data.code || '').toUpperCase();
+            try {
+                if (data.type === 'read_messages') await auth.markMessagesRead(code, session.userId);
+                else send(ws, { type: 'messages', code, messages: await auth.getMessages(code, session.userId) });
+            } catch (e) {
+                console.error('Messages error:', e.message);
             }
             break;
         }

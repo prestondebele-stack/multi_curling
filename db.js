@@ -190,6 +190,21 @@ async function initSchema() {
         await pool.query(`ALTER TABLE async_games ADD COLUMN IF NOT EXISTS seq INTEGER DEFAULT 0;`);
         await pool.query(`ALTER TABLE async_games ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMP DEFAULT NULL;`);
 
+        // v139: Messages stay with their game, unread until the other player opens them
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS game_messages (
+                id SERIAL PRIMARY KEY,
+                game_code VARCHAR(8) NOT NULL,
+                from_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                to_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                text VARCHAR(80) NOT NULL,
+                is_read BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT NOW()
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_game ON game_messages(game_code);
+            CREATE INDEX IF NOT EXISTS idx_messages_to ON game_messages(to_user_id);
+        `);
+
         // v130: Login sessions survive server restarts / deploys
         await pool.query(`
             CREATE TABLE IF NOT EXISTS sessions (

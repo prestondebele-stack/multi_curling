@@ -182,6 +182,8 @@ const CurlingNetwork = (() => {
         onConnectionVerified: null,
         // Chat
         onChatMessage: null,
+        onMessages: null,
+        onInviteInfo: null,
         // v130
         onState: null,
         onSeatTaken: null,
@@ -364,7 +366,13 @@ const CurlingNetwork = (() => {
                 break;
 
             case 'chat_message':
-                if (callbacks.onChatMessage) callbacks.onChatMessage(data.text, data.from);
+                if (callbacks.onChatMessage) callbacks.onChatMessage(data);
+                break;
+            case 'invite_info':
+                if (callbacks.onInviteInfo) callbacks.onInviteInfo(data);
+                break;
+            case 'messages':
+                if (callbacks.onMessages) callbacks.onMessages(data);
                 break;
 
             case 'opponent_disconnected':
@@ -883,7 +891,10 @@ const CurlingNetwork = (() => {
         sendSweepChange(level) { send({ type: 'sweep_change', level }); },
         sendRematch() { send({ type: 'rematch' }); },
         sendLeave() { send({ type: 'leave' }); },
-        sendChatMessage(text) { send({ type: 'chat_message', text }); },
+        sendChatMessage(text) { return send({ type: 'chat_message', text }); },
+        sendGetInvite(code) { send({ type: 'get_invite', code }); },
+        sendGetMessages(code) { send({ type: 'get_messages', code }); },
+        sendReadMessages(code) { return send({ type: 'read_messages', code }); },
 
         // v112: These are no longer needed — server handles everything
         // Kept as no-ops for any remaining code paths
@@ -1014,6 +1025,8 @@ const CurlingNetwork = (() => {
         onConnectionVerified(cb) { callbacks.onConnectionVerified = cb; },
         // Chat
         onChatMessage(cb) { callbacks.onChatMessage = cb; },
+        onInviteInfo(cb) { callbacks.onInviteInfo = cb; },
+        onMessages(cb) { callbacks.onMessages = cb; },
         // v130
         onState(cb) { callbacks.onState = cb; },
         onSeatTaken(cb) { callbacks.onSeatTaken = cb; },
