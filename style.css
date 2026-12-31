@@ -3289,3 +3289,10 @@ body.online-game #sweep-control { display: none; }
 #auth-register-form input[type="text"], #auth-register-form input[type="password"], #auth-register-form select,
 #google-username-form input[type="text"], #google-username-form select { width: 250px; box-sizing: border-box; }
 .lobby-toast { max-width: min(420px, 90vw); box-sizing: border-box; }
+
+/* v142: the owner's visitor counts */
+#visitors-panel { flex-direction: column; align-items: center; gap: 12px; width: 100%; }
+#visitors-panel table { border-collapse: collapse; font-size: 12px; color: #dfe6f5; }
+#visitors-panel th, #visitors-panel td { padding: 6px 5px; text-align: center; border-bottom: 1px solid #334; }
+#visitors-panel th { font-weight: 600; color: #9aa5c0; vertical-align: bottom; }
+#visitors-panel td:first-child { white-space: nowrap; }

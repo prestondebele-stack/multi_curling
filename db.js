@@ -190,6 +190,16 @@ async function initSchema() {
         await pool.query(`ALTER TABLE async_games ADD COLUMN IF NOT EXISTS seq INTEGER DEFAULT 0;`);
         await pool.query(`ALTER TABLE async_games ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMP DEFAULT NULL;`);
 
+        // v142: Visitor counts: daily totals only, nothing about any person
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS daily_counts (
+                day VARCHAR(10) NOT NULL,
+                event VARCHAR(20) NOT NULL,
+                n INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (day, event)
+            );
+        `);
+
         // v139: Messages stay with their game, unread until the other player opens them
         await pool.query(`
             CREATE TABLE IF NOT EXISTS game_messages (

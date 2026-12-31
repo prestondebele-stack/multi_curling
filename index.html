@@ -13,11 +13,22 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="Curling">
-    <link rel="apple-touch-icon" href="icon-192.png">
-    <meta name="description" content="Realistic curling game with real physics — Online Curling">
+    <link rel="apple-touch-icon" href="icon-180.png">
+    <link rel="icon" type="image/png" href="icon-48.png">
+    <meta name="description" content="Play curling with a friend, or practice against the computer. Free, right in your browser.">
+
+    <!-- Link previews. The server puts the inviter's name in the title. -->
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="Online Curling">
+    <meta property="og:title" content="Online Curling">
+    <meta property="og:description" content="Play curling with a friend, or practice against the computer. Free, right in your browser.">
+    <meta property="og:image" content="https://www.onlinecurling.com/share.jpg">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <meta property="og:image:alt" content="A curling rock sitting in the house">
+    <meta name="twitter:card" content="summary_large_image">
 
     <link rel="stylesheet" href="style.css">
-    <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 
 <body>
@@ -71,6 +82,7 @@
                     <button id="lobby-leaderboard">Leaderboard</button>
                     <button id="lobby-history">Match history</button>
                     <button id="lobby-best-shots">Best shots</button>
+                    <button id="home-visitors" style="display:none;">Visitors</button>
                 </div>
                 <button id="auth-logout" type="button">Log out</button>
                 <a id="feedback-link" href="https://docs.google.com/forms/d/e/1FAIpQLSf7kM-JpK2Ib96Meje2M80oekRaQZzzRYp8T291vuurWQfCmA/viewform?usp=header" target="_blank" rel="noopener noreferrer">💬 Suggest a Feature</a>
@@ -354,6 +366,14 @@
                     <p id="best-shots-week-label" style="color:#888;font-size:12px;margin:0 0 8px;"></p>
                     <div id="best-shots-list"></div>
                     <button id="lobby-best-shots-back" class="lobby-btn secondary">Back</button>
+                </div>
+                <div id="visitors-panel" style="display:none;">
+                    <h3>Visitors</h3>
+                    <table>
+                        <thead><tr><th>Day</th><th>Visits</th><th>Came back</th><th>Sign-ups</th><th>Invites opened</th><th>Computer started / finished</th><th>Online finished</th></tr></thead>
+                        <tbody id="visitors-rows"></tbody>
+                    </table>
+                    <button id="visitors-back" class="lobby-btn secondary">Back</button>
                 </div>
                 <div id="name-panel" style="display:none;">
                     <h3>Your name and flag</h3>

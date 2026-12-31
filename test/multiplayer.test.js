@@ -29,7 +29,7 @@ let serverLog = '';
 
 before(async () => {
     server = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-        env: { ...process.env, PORT: String(PORT), DATABASE_URL: 'pg-mem', PUSH_TEST_LOG: '1', ...Object.fromEntries(Object.entries(TIMERS).map(([k, v]) => [k, String(v)])) },
+        env: { ...process.env, PORT: String(PORT), DATABASE_URL: 'pg-mem', PUSH_TEST_LOG: '1', OWNER_USERNAME: 'TheOwner', ...Object.fromEntries(Object.entries(TIMERS).map(([k, v]) => [k, String(v)])) },
         stdio: ['ignore', 'pipe', 'pipe'],
     });
     const onData = (buf) => {
@@ -748,4 +748,39 @@ test('messages about friends: request and acceptance are clear on screen and as 
     a.send({ type: 'get_friends_list' });
     assert.deepEqual((await a.next('friends_list')).friends.map(f => [f.name, f.country]), [['Kari M.', 'NO']]);
     a.close(); b.close();
+});
+
+// ---- v142: link previews and visitor counts ----
+
+test('invite link: the preview names who is inviting, and only while the invite is open', async () => {
+    const page = async (query) => (await fetch(`http://127.0.0.1:${PORT}/${query}`)).text();
+    const host = await newPerson('previewhost', 'Brian', "D'Arcy", 'CA');
+    host.send({ type: 'create_async_game', totalEnds: 4 });
+    const { code } = await host.next('async_game_created');
+    assert.match(await page('?join=' + code.toLowerCase()), /og:title" content="Brian D\. wants to play you at curling!"/);
+    for (const other of ['', '?join=ZZZZ', '?game=' + code]) assert.match(await page(other), /og:title" content="Online Curling"/);
+    const friend = await newUser('fr');
+    friend.send({ type: 'join_room', code });
+    await friend.next('game_start');
+    assert.match(await page('?join=' + code), /og:title" content="Online Curling"/);
+    host.close(); friend.close();
+});
+
+test('accounts: visitor counts add up, and only the owner can see them', async () => {
+    const hit = (body) => fetch(`http://127.0.0.1:${PORT}/count`, { method: 'POST', body });
+    for (const e of ['new', 'new', 'back', 'made_up', 'x'.repeat(500)]) assert.equal((await hit(e)).status, 204);
+    const other = await newUser('nosy');
+    other.send({ type: 'get_counts' });
+    const owner = await newUser('ow');
+    owner.send({ type: 'register', username: 'theowner', password: 'pass1234' });
+    await owner.next('auth_success');
+    owner.send({ type: 'get_profile' });
+    assert.equal((await owner.next('profile_data')).profile.isOwner, true);
+    owner.send({ type: 'get_counts' });
+    const { days } = await owner.next('counts');
+    assert.equal(days.length, 1);
+    assert.deepEqual([days[0].counts.new, days[0].counts.back, days[0].counts.made_up], [2, 1, undefined]);
+    assert.ok(days[0].counts.signup >= 2);
+    assert.ok(!other.has('counts'));
+    other.close(); owner.close();
 });
