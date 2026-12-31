@@ -530,34 +530,30 @@
         document.getElementById('controls-panel').classList.remove('bot-disabled');
     }
 
-    // v140: Online, every throw starts fresh: no handle picked, weight at the
-    // far left, so nothing carries over from the last shot (or from watching the
-    // opponent's). Once per turn, so a reconnect keeps what was already chosen.
+    // v140: Every throw starts fresh, online or not: no handle picked, weight at
+    // the far left, so nothing carries over from the last shot (or from watching
+    // the opponent's). Once per turn, so a reconnect keeps what was already chosen.
     let _freshThrowKey = '';
 
     function handlePicked() {
         return !!document.querySelector('.spin-btn.active');
     }
 
-    function setThrowControls({ weight, handle }) {
+    function freshThrowControls() {
+        const key = [gameState.roomCode, gameState.currentEnd, gameState.redThrown, gameState.yellowThrown].join(':');
+        if (key === _freshThrowKey) return;
+        _freshThrowKey = key;
         const set = (id, value) => {
             const slider = document.getElementById(id);
             slider.value = value;
             slider.dispatchEvent(new Event('input')); // updates its label
         };
         set('aim-slider', 0);
-        set('weight-slider', weight);
+        set('weight-slider', 0);
         set('spin-amount-slider', 2.5);
-        document.getElementById('spin-cw').classList.toggle('active', handle === 'in');
+        document.getElementById('spin-cw').classList.remove('active');
         document.getElementById('spin-ccw').classList.remove('active');
-        document.getElementById('spin-value').textContent = handle === 'in' ? 'In-turn' : 'Pick In or Out';
-    }
-
-    function freshThrowControls() {
-        const key = [gameState.roomCode, gameState.currentEnd, gameState.redThrown, gameState.yellowThrown].join(':');
-        if (key === _freshThrowKey) return;
-        _freshThrowKey = key;
-        setThrowControls({ weight: 0, handle: null });
+        document.getElementById('spin-value').textContent = 'Pick In or Out';
     }
 
     // Set up throw controls based on whose turn it is.
@@ -565,35 +561,30 @@
     // in flight, and the socket is up. No more "verify" gate that could stick.
     function setupTurnControls() {
         const throwBtn = document.getElementById('throw-btn');
-        if (gameState.onlineMode) {
-            const canThrow = isMyTurn() && gameState.phase === 'aiming'
-                && !gameState._myThrowInFlight && !gameState._opponentThrowPending;
-            if (canThrow) {
-                const connected = CurlingNetwork.isConnected();
-                enableControlsForHuman();
-                freshThrowControls();
-                const picked = handlePicked();
-                document.getElementById('spin-buttons').classList.toggle('pick', !picked);
-                throwBtn.style.display = '';
-                throwBtn.disabled = !connected || !picked;
-                throwBtn.textContent = !connected ? 'RECONNECTING...' : picked ? 'THROW' : 'PICK IN OR OUT';
-                throwBtn.classList.toggle('connecting', !connected);
-                const key = gameState._lastEpoch + ':' + gameState._lastSeq;
-                if (gameState._turnNotifiedKey !== key) {
-                    gameState._turnNotifiedKey = key;
-                    TabNotify.notify();
-                }
-                refreshShotTools();
-            } else {
-                disableControlsForBot();
-                document.getElementById('spin-buttons').classList.remove('pick');
-                throwBtn.disabled = true;
-                throwBtn.textContent = 'THROW';
-                throwBtn.classList.remove('connecting');
+        const online = gameState.onlineMode;
+        const canThrow = gameState.phase === 'aiming' && (online
+            ? isMyTurn() && !gameState._myThrowInFlight && !gameState._opponentThrowPending
+            : !isBotTurn());
+        if (canThrow) {
+            const connected = !online || CurlingNetwork.isConnected();
+            enableControlsForHuman();
+            freshThrowControls();
+            const picked = handlePicked();
+            document.getElementById('spin-buttons').classList.toggle('pick', !picked);
+            throwBtn.style.display = '';
+            throwBtn.disabled = !connected || !picked;
+            throwBtn.textContent = !connected ? 'RECONNECTING...' : picked ? 'THROW' : 'PICK IN OR OUT';
+            throwBtn.classList.toggle('connecting', !connected);
+            const key = gameState._lastEpoch + ':' + gameState._lastSeq;
+            if (online && gameState._turnNotifiedKey !== key) {
+                gameState._turnNotifiedKey = key;
+                TabNotify.notify();
             }
+            refreshShotTools();
             return;
         }
         disableControlsForBot();
+        document.getElementById('spin-buttons').classList.remove('pick');
         throwBtn.disabled = true;
         throwBtn.textContent = 'THROW';
         throwBtn.classList.remove('connecting');
@@ -1412,7 +1403,7 @@
     // The player's throw: through the line bar when it's in play
     function throwStone() {
         if (isBotTurn()) return deliverStone();
-        if (gameState.onlineMode && !handlePicked()) return; // Enter key too
+        if (!handlePicked()) return; // Enter key too
         const weight = parseFloat(document.getElementById('weight-slider').value);
         if (!LineBar.start(weight, (miss) => deliverStone(miss))) deliverStone();
     }
@@ -1593,12 +1584,8 @@
         const gs = gameState;
         setTimeout(() => {
             if (gameState !== gs || gs.onlineMode) return;
-            if (isBotTurn()) {
-                triggerBotTurn();
-            } else {
-                enableControlsForHuman();
-                document.getElementById('throw-btn').disabled = false;
-            }
+            if (isBotTurn()) triggerBotTurn();
+            else setupTurnControls();
         }, 500);
     }
 
@@ -1658,13 +1645,7 @@
         updateUI();
         setupTurnControls();
 
-        // For local/bot mode, trigger bot turn if applicable
-        if (!gameState.onlineMode && isBotTurn()) {
-            triggerBotTurn();
-        } else if (!gameState.onlineMode) {
-            enableControlsForHuman();
-            document.getElementById('throw-btn').disabled = false;
-        }
+        if (isBotTurn()) triggerBotTurn();
     });
 
     function showGameOver() {
@@ -1837,17 +1818,6 @@
     // --------------------------------------------------------
     function updateUI() {
         refreshShotTools();
-        if (!gameState.onlineMode) {
-            // Back from an online game: local play always has a handle picked
-            _freshThrowKey = '';
-            if (!handlePicked()) {
-                document.getElementById('spin-buttons').classList.remove('pick');
-                const throwBtn = document.getElementById('throw-btn');
-                throwBtn.textContent = 'THROW';
-                throwBtn.classList.remove('connecting');
-                setThrowControls({ weight: 32, handle: 'in' });
-            }
-        }
         const teamLabel = document.getElementById('current-team-label');
         const stonesLabel = document.getElementById('stones-remaining');
 
@@ -1955,15 +1925,8 @@
         LocalGame.save();
         updateUI();
 
-        document.getElementById('aim-slider').value = 0;
-        document.getElementById('aim-value').textContent = '0.0°';
-
-        if (isBotTurn()) {
-            triggerBotTurn();
-        } else {
-            enableControlsForHuman();
-            document.getElementById('throw-btn').disabled = false;
-        }
+        if (isBotTurn()) triggerBotTurn();
+        else setupTurnControls();
     }
 
     // --------------------------------------------------------
@@ -3671,14 +3634,14 @@
         document.getElementById('spin-cw').classList.add('active');
         document.getElementById('spin-ccw').classList.remove('active');
         document.getElementById('spin-value').textContent = 'In-turn';
-        if (gameState.onlineMode) setupTurnControls();
+        if (gameState.phase === 'aiming') setupTurnControls();
     });
 
     document.getElementById('spin-ccw').addEventListener('click', () => {
         document.getElementById('spin-ccw').classList.add('active');
         document.getElementById('spin-cw').classList.remove('active');
         document.getElementById('spin-value').textContent = 'Out-turn';
-        if (gameState.onlineMode) setupTurnControls();
+        if (gameState.phase === 'aiming') setupTurnControls();
     });
 
     // Sweep buttons
@@ -3925,8 +3888,10 @@
         document.getElementById('current-end').textContent = '1';
         document.getElementById('throw-btn').disabled = false;
         enableControlsForHuman();
+        _freshThrowKey = '';
 
         updateUI();
+        if (!gameState.onlineMode) setupTurnControls();
 
         // Show tutorial for first-time players
         if (gameState.currentEnd === 1) {
@@ -4003,8 +3968,9 @@
         document.getElementById('difficulty-selector').classList.remove('hidden');
         document.getElementById('ends-selector-local').classList.remove('hidden');
         // If it's now the bot's turn, trigger it
-        if (isBotTurn() && gameState.phase === 'aiming') {
-            triggerBotTurn();
+        if (gameState.phase === 'aiming') {
+            if (isBotTurn()) triggerBotTurn();
+            else setupTurnControls();
         }
         settingsDropdown.classList.remove('open');
         settingsToggle.classList.remove('active');
@@ -4020,10 +3986,8 @@
         document.getElementById('mode-online').classList.remove('active');
         document.getElementById('difficulty-selector').classList.add('hidden');
         document.getElementById('ends-selector-local').classList.remove('hidden');
-        enableControlsForHuman();
-        if (gameState.phase === 'aiming') {
-            document.getElementById('throw-btn').disabled = false;
-        }
+        if (gameState.phase === 'aiming') setupTurnControls();
+        else enableControlsForHuman();
         settingsDropdown.classList.remove('open');
         settingsToggle.classList.remove('active');
     });
@@ -4895,7 +4859,7 @@
     const tutorialSteps = [
         { text: 'Adjust the Aim slider to angle your shot left or right.', target: 'aim-slider' },
         { text: 'Set Weight to control power \u2014 from a soft Guard to a hard Takeout.', target: 'weight-slider' },
-        { text: 'Choose spin direction \u2014 the stone curls that way on the ice.', target: 'spin-direction' },
+        { text: 'Pick In or Out for every throw \u2014 it decides which way the stone curls.', target: 'spin-buttons' },
         { text: 'Tap THROW to deliver your stone!', target: 'throw-btn' },
         { text: 'Hold SWEEP during delivery to straighten and extend the shot.', target: 'sweep-toggle-btn' },
     ];

@@ -667,7 +667,7 @@ input[type="range"]::-moz-range-thumb {
     border-color: #5c9ae6;
 }
 
-/* Online: a handle must be picked for every throw */
+/* A handle must be picked for every throw */
 #spin-buttons.pick .spin-btn {
     color: #fff;
     border-color: #ffb300;
