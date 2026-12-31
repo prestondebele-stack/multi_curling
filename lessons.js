@@ -48,6 +48,19 @@ const CurlingLessons = (() => {
         return 'It slid through the rings. Use less weight.';
     }
 
+    // Did the shot touch the guard (always the first rock in these setups)?
+    const guardMoved = (lesson, others) => !others[0].active ||
+        Math.hypot(others[0].x - lesson.stones[0].x, others[0].y - lesson.stones[0].y) > 0.02;
+
+    // Bumping the yellow rock off the button and lying there instead
+    function judgeBump(rock, yellow, shot) {
+        if (inHouse(rock) && (!inHouse(yellow) || toButton(rock) < toButton(yellow))) return null; // made it
+        if (Math.hypot(yellow.x, yellow.y - TEE) < 0.02) return wrongSide(shot) || (Math.abs(rock.x) > 0.3 && !isGuard(rock) ? aimMore(rock) : whatHappened(rock));
+        if (inHouse(rock)) return 'You touched it, but yellow is still closer. Use a little more weight.';
+        return 'You hit it off-center, so your rock rolled away. Point the dashed line right at the broom.';
+    }
+
+    // demo:   a throw the lesson can make first ("Show me")
     // team: the player is always red. x and y are feet from the button
     // (y negative = in front of it).
     // steps:  throws that are set up for the player, to watch and compare
@@ -131,6 +144,51 @@ const CurlingLessons = (() => {
                 if (inHouse(rock)) return { ok: true, text: 'You swept it into the rings!' };
                 if (isGuard(rock) || !rock.active) return { ok: false, text: 'It came up short. Start sweeping sooner and keep holding.' };
                 return { ok: false, text: whatHappened(rock) };
+            },
+        },
+        {
+            id: 'around', title: 'Curl around a guard', broom: true,
+            text: 'A yellow guard blocks the straight path to the button. That is why curl matters: aim at the broom, slide past the guard, and curl in behind it. Draw weight.',
+            stones: [{ team: 'yellow', x: 0, y: -11 }],
+            demo: { spin: 1, weight: 32, after: 'It started left of the guard, then curled in behind it as it slowed down. Rocks curl most near the end. Now you try.' },
+            judge({ rock, others, shot }) {
+                if (guardMoved(this, others)) return { ok: false, text: wrongSide(shot) || 'You hit the guard. Aim a little wider, so the rock has room to pass before it curls.' };
+                if (inHouse(rock)) return { ok: true, text: 'You went around it! Now that guard protects your rock.' };
+                return { ok: false, text: wrongSide(shot) || whatHappened(rock) };
+            },
+        },
+        {
+            id: 'side', title: 'Pick the open side', broom: true,
+            text: 'This guard sits a little to the left. In starts out left and curls right. Out starts right and curls left. Which one has a clear path? Draw to the rings.',
+            stones: [{ team: 'yellow', x: -1.5, y: -11 }],
+            demo: { spin: -1, weight: 32, after: 'The guard is on the left, so go right: Out starts on the open side and curls back in. Now you try.' },
+            judge({ rock, others, shot }) {
+                if (guardMoved(this, others)) {
+                    return { ok: false, text: shot.spin > 0 ? 'In starts out to the left, right where the guard is. Try Out: it starts on the open side.' : 'You hit the guard. Aim a little more right.' };
+                }
+                if (inHouse(rock)) return { ok: true, text: 'Clear path, and into the rings. Good players look for the open side first.' };
+                return { ok: false, text: wrongSide(shot) || whatHappened(rock) };
+            },
+        },
+        {
+            id: 'bump', title: 'Bump it back', broom: true,
+            text: 'Yellow is on the button. You do not have to blast it: bump it back and take its place. Set Weight to Hack, a little faster than a draw, and aim at the broom.',
+            stones: [{ team: 'yellow', x: 0, y: 0 }],
+            demo: { spin: 1, weight: 38, after: 'Hit it full and yellow takes the speed and slides back, while your rock nearly stops where they met. Now you try.' },
+            judge({ rock, others, shot }) {
+                const miss = judgeBump(rock, others[0], shot);
+                return miss ? { ok: false, text: miss } : { ok: true, text: 'Bumped! Yellow moved back and your rock is closest now.' };
+            },
+        },
+        {
+            id: 'both', title: 'Around and bump', broom: true,
+            text: 'Put it together. Yellow is on the button behind a guard. Curl In around the guard, with a little more than Draw weight, and bump yellow back.',
+            stones: [{ team: 'yellow', x: 0.5, y: -11 }, { team: 'yellow', x: 0, y: 0 }],
+            demo: { spin: 1, weight: 36, after: 'Slow enough to curl around the guard, fast enough to move yellow. Too fast and it would not curl enough. Now you try.' },
+            judge({ rock, others, shot }) {
+                if (guardMoved(this, others)) return { ok: false, text: wrongSide(shot) || (shot.spin < 0 ? 'The guard blocks that side. Try In, which starts on the left.' : 'You hit the guard. Aim a little wider, or use less weight so it curls more.') };
+                const miss = judgeBump(rock, others[1], shot);
+                return miss ? { ok: false, text: miss } : { ok: true, text: 'Around the guard and yellow is bumped. That is a shot good teams play!' };
             },
         },
         {

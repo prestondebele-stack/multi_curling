@@ -6259,10 +6259,13 @@
         } catch (_) { return []; }
     }
 
-    let lessonPaths = []; // [{ label, points }] thrown so far in this lesson
+    let lessonPaths = []; // [{ lesson, label, points }] thrown so far in this lesson
+    const EXAMPLE = 'Example';
 
-    function startLesson(lesson, step = 0) {
-        if (step === 0) lessonPaths = [];
+    // demo: the lesson makes the throw first, to show how it goes
+    function startLesson(lesson, step = 0, demo = false) {
+        // An example stays on the ice while the player tries to match it
+        if (step === 0) lessonPaths = demo ? [] : lessonPaths.filter(p => p.lesson === lesson && p.label === EXAMPLE);
         LocalGame.park();
         try { localStorage.setItem('curling_tutorial_done', '1'); } catch (_) { } // the lessons cover those tips
         for (const id of ['game-over-screen', 'end-summary-overlay']) document.getElementById(id).style.display = 'none';
@@ -6276,8 +6279,11 @@
         gameState.hammer = lesson.hammer ? TEAMS.RED : TEAMS.YELLOW;
         gameState.stones = lesson.stones.map(s => createStone(s.team === 'red' ? TEAMS.RED : TEAMS.YELLOW, s.x, s.y));
         document.body.classList.add('lesson');
-        const { preset, text } = lesson.steps ? lesson.steps[step] : lesson;
-        for (const id of lesson.steps ? ['aim', 'spin', 'weight'] : lesson.lock || []) document.body.classList.add('lesson-lock-' + id);
+        gameState._lessonDemo = demo;
+        const { text } = lesson.steps ? lesson.steps[step] : lesson;
+        const preset = demo ? { ...lesson.demo, aim: CurlingLessons.aimFor(lesson.demo.weight, lesson.demo.spin) }
+            : lesson.steps ? lesson.steps[step].preset : lesson.preset;
+        for (const id of lesson.steps || demo ? ['aim', 'spin', 'weight'] : lesson.lock || []) document.body.classList.add('lesson-lock-' + id);
         updateUI();
         setupTurnControls();
         if (preset) {
@@ -6289,7 +6295,9 @@
             }
             if (preset.spin) document.getElementById(preset.spin > 0 ? 'spin-cw' : 'spin-ccw').click();
         }
-        showLessonCard('', text, [['Skip', () => nextLesson(lesson)]]);
+        if (demo) { deliverStone(); return; }
+        showLessonCard('', text, [['Skip', () => nextLesson(lesson)],
+            ...(lesson.demo ? [['Show me', () => startLesson(lesson, 0, true)]] : [])]);
     }
 
     // The rock has stopped (or left play)
@@ -6299,7 +6307,12 @@
         gameState._lessonOver = true;
         const rock = gameState.deliveredStone;
         const step = lesson.steps && lesson.steps[gameState._lessonStep];
-        lessonPaths.push({ label: step ? step.label : '', points: stoneTrail.slice() });
+        const demo = gameState._lessonDemo;
+        lessonPaths.push({ lesson, label: demo ? EXAMPLE : step ? step.label : '', points: stoneTrail.slice() });
+        if (demo) {
+            showLessonCard('good', lesson.demo.after, [['Show me again', () => startLesson(lesson, 0, true)], ['Your turn', () => startLesson(lesson)]]);
+            return;
+        }
         if (step && gameState._lessonStep < lesson.steps.length - 1) {
             showLessonCard('good', step.after, [['Skip', () => nextLesson(lesson)], ['Next', () => startLesson(lesson, gameState._lessonStep + 1)]]);
             return;

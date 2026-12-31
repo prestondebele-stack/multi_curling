@@ -64,6 +64,27 @@ test('lessons: aiming at the broom works, and it moves in as the weight goes up'
     assert.match(play('aim', { weight: 32, aim: -1.5, spin: -1 }).text, /Out curls left and you aimed left/);
 });
 
+test('lessons: every "Show me" throw makes the shot, and following the broom does too', () => {
+    const demos = LESSONS.filter((l) => l.demo);
+    assert.equal(demos.length, 4);
+    for (const { id, demo: { weight, spin } } of demos) {
+        // The slider moves in steps of 0.05, and nobody is perfect
+        for (const off of [-0.1, 0, 0.1]) assert.ok(play(id, { weight, spin, aim: aimFor(weight, spin) + off }).ok, `${id} ${off}`);
+    }
+    for (const spin of [1, -1]) {
+        for (const weight of [37, 42, 48]) assert.ok(play('bump', { weight, spin, aim: aimFor(weight, spin) }).ok, `bump ${weight}`);
+        assert.ok(play('around', { weight: 32, spin, aim: aimFor(32, spin) }).ok);
+    }
+});
+
+test('lessons: the guard setups explain what went wrong', () => {
+    assert.match(play('around', { weight: 32, aim: 2, spin: -1 }).text, /wider/);
+    assert.match(play('side', { weight: 32, aim: aimFor(32, 1), spin: 1 }).text, /Try Out/);
+    assert.match(play('bump', { weight: 30, aim: aimFor(30, 1) }).text, /more weight/);
+    assert.match(play('bump', { weight: 38, aim: 1 }).text, /Aim left/);
+    assert.match(play('both', { weight: 60, aim: 0 }).text, /less weight/);
+});
+
 test('lessons: the sweeping lesson needs the sweep', () => {
     const { preset } = LESSONS.find((l) => l.id === 'sweep');
     assert.ok(!play('sweep', preset).ok);
