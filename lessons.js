@@ -55,7 +55,11 @@ const CurlingLessons = (() => {
     // Bumping the yellow rock off the button and lying there instead
     function judgeBump(rock, yellow, shot) {
         if (inHouse(rock) && (!inHouse(yellow) || toButton(rock) < toButton(yellow))) return null; // made it
-        if (Math.hypot(yellow.x, yellow.y - TEE) < 0.02) return wrongSide(shot) || (Math.abs(rock.x) > 0.3 && !isGuard(rock) ? aimMore(rock) : whatHappened(rock));
+        if (Math.hypot(yellow.x, yellow.y - TEE) < 0.02) { // never touched
+            if (wrongSide(shot)) return wrongSide(shot);
+            if (inHouse(rock) && rock.y < TEE - STONE.radius) return 'It stopped before it reached yellow. Use a little more weight.';
+            return isGuard(rock) || (!rock.active && rock.y < TEE) ? whatHappened(rock) : aimMore(rock);
+        }
         if (inHouse(rock)) return 'You touched it, but yellow is still closer. Use a little more weight.';
         return 'You hit it off-center, so your rock rolled away. Point the dashed line right at the broom.';
     }
