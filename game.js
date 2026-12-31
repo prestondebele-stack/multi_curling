@@ -64,6 +64,10 @@
             canvas.height = window.innerHeight;
         }
 
+        // How much of the screen beside and below the ice belongs to the controls
+        document.body.style.setProperty('--ice-right', (window.innerWidth - canvas.width) + 'px');
+        document.body.style.setProperty('--ice-bottom', (window.innerHeight - canvas.height) + 'px');
+
         updateScale();
     }
 
@@ -497,7 +501,48 @@
                 subscribe();
             },
             updateButtons,
+            isIOS,
+            isStandalone,
         };
+    })();
+
+    // --------------------------------------------------------
+    // v143: GET THE APP
+    // Chrome, Edge and Android install with one tap. iPhones and the rest have no
+    // install button for websites, so those players get the steps instead.
+    // --------------------------------------------------------
+    (() => {
+        const btn = document.getElementById('get-app-btn');
+        let installPrompt = null;
+        if (!PushSetup.isStandalone()) btn.style.display = '';
+        window.addEventListener('beforeinstallprompt', (e) => {
+            e.preventDefault(); // our own button asks, when the player wants it
+            installPrompt = e;
+        });
+        window.addEventListener('appinstalled', () => { btn.style.display = 'none'; });
+        btn.addEventListener('click', async () => {
+            if (installPrompt) {
+                const prompt = installPrompt;
+                installPrompt = null; // a browser lets each one be used once
+                prompt.prompt();
+                return;
+            }
+            const steps = PushSetup.isIOS() ? [
+                'Tap the Share button (a square with an arrow pointing up). It may be behind the \u22EF button.',
+                'Scroll down and tap Add to Home Screen.',
+                'Tap Add. The curling rock is now on your phone.',
+            ] : [
+                'Open your browser\u2019s menu (\u22EE or \u2261).',
+                'Choose Install app or Add to Home screen.',
+                'If you do not see it, you may already have the app. If not, open this site in Chrome or Edge.',
+            ];
+            const list = document.getElementById('get-app-steps');
+            list.innerHTML = '';
+            for (const step of steps) list.appendChild(document.createElement('li')).textContent = step;
+            dismissWelcome();
+            showLobbyPanel('get-app-panel');
+        });
+        document.getElementById('get-app-back').addEventListener('click', () => showWelcome());
     })();
 
     // v130: Service worker → page messages (notification tapped while app is open)
@@ -856,6 +901,7 @@
         }
 
         function showTipOnce() {
+            if (gameState.lesson) return;
             try {
                 if (localStorage.getItem(TIP_KEY)) return;
                 localStorage.setItem(TIP_KEY, '1');
@@ -1014,6 +1060,7 @@
 
         // Finish any stone still moving, save, and let go of the board
         function park() {
+            if (gameState.lesson) resetGame();
             if (!mode || gameState.onlineMode) return;
             if (gameState.isReplaying && gameState._replayRestore) gameState._replayRestore();
             settleLocalThrow();
@@ -1062,7 +1109,7 @@
             return s ? `Continue \u00B7 End ${s.currentEnd} \u00B7 ${s.redScore}\u2013${s.yellowScore}` : fallback;
         }
 
-        const onScreen = () => !!mode && !gameState.onlineMode && !homeOpen &&
+        const onScreen = () => (!!mode || !!gameState.lesson) && !gameState.onlineMode && !homeOpen &&
             document.getElementById('lobby-screen').style.display === 'none';
 
         return { open, park, save, clear, restart, confirmRestart, describe, onScreen };
@@ -1249,6 +1296,7 @@
         }
 
         gameState.phase = 'delivering';
+        if (gameState.lesson) document.getElementById('lesson-card').className = ''; // a clear view of the rock
         SplitWatch.start(weightPct);
         document.getElementById('throw-btn').disabled = true;
         document.getElementById('sweep-toggle-btn').style.display = 'block';
@@ -1303,7 +1351,7 @@
         });
 
         function feel() {
-            if (!enabled || gameState.onlineMode) return null;
+            if (!enabled || gameState.onlineMode || gameState.lesson) return null;
             return gameState.botMode ? FEEL[CurlingBot.getDifficulty()] || null : FEEL.medium;
         }
 
@@ -1834,13 +1882,20 @@
         }
         teamLabel.style.color = gameState.currentTeam === TEAMS.RED ? '#e53935' : '#fdd835';
 
+        if (gameState.lesson) {
+            teamLabel.textContent = gameState.lesson.title;
+            teamLabel.style.color = '#fff';
+        }
+
         // Trigger turn change pulse animation
         teamLabel.classList.remove('team-change-pulse');
         void teamLabel.offsetWidth; // force reflow to restart animation
         teamLabel.classList.add('team-change-pulse');
 
         const thrown = gameState.currentTeam === TEAMS.RED ? gameState.redThrown : gameState.yellowThrown;
-        stonesLabel.textContent = `Stone ${Math.min(thrown + 1, 8)} of 8`;
+        stonesLabel.textContent = gameState.lesson
+            ? `Lesson ${CurlingLessons.LESSONS.indexOf(gameState.lesson) + 1} of ${CurlingLessons.LESSONS.length}`
+            : `Stone ${Math.min(thrown + 1, 8)} of 8`;
 
         // v115b: Only show throw/sweep buttons based on current state
         if (gameState._myThrowInFlight) {
@@ -1900,6 +1955,7 @@
     function nextTurn() {
         // Clear the scheduling guard
         gameState._nextTurnScheduled = false;
+        if (gameState.lesson) { finishLesson(); return; }
 
         // v112: In online mode, server handles turn switching — nextTurn is only for local/bot
         // (online mode uses throw_result from server to advance turns)
@@ -2472,6 +2528,7 @@
     }
 
     function drawScoreOverlay() {
+        if (gameState.lesson) return; // the lesson card is there
         // Show which stones are scoring near the house
         if (gameState.phase === 'scoring' || gameState.phase === 'aiming' || gameState.phase === 'waitingNextTurn') {
             const teeX = 0;
@@ -3205,6 +3262,7 @@
         // Render
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         drawSheet();
+        drawLessonZone();
         drawAimLine();
 
         // Draw trail
@@ -3722,6 +3780,7 @@
     function resetGame() {
         console.log('[RESET_GAME] resetGame called, onlineMode:', gameState.onlineMode, 'phase:', gameState.phase);
         console.trace('[RESET_GAME] stack trace');
+        hideLesson();
         // v105: Stop Worker if running
         stopPhysicsWorker();
         SplitWatch.hide();
@@ -3787,6 +3846,9 @@
         document.getElementById('current-end').textContent = '1';
         document.getElementById('throw-btn').disabled = false;
         enableControlsForHuman();
+        for (const level of ['none', 'light', 'hard']) {
+            document.getElementById('sweep-' + level).classList.toggle('active', level === 'none');
+        }
         _freshThrowKey = '';
 
         updateUI();
@@ -3945,7 +4007,7 @@
 
     // One panel at a time, over the home screen
     function showLobbyPanel(panelId) {
-        const panels = ['lobby-opening-panel', 'lobby-queue-panel', 'lobby-starting-panel', 'auth-panel', 'lobby-friends-panel', 'lobby-leaderboard-panel', 'lobby-history-panel', 'lobby-best-shots-panel', 'play-friend-panel', 'name-panel', 'visitors-panel'];
+        const panels = ['lobby-opening-panel', 'lobby-queue-panel', 'lobby-starting-panel', 'auth-panel', 'lobby-friends-panel', 'lobby-leaderboard-panel', 'lobby-history-panel', 'lobby-best-shots-panel', 'play-friend-panel', 'name-panel', 'visitors-panel', 'get-app-panel'];
         panels.forEach(id => {
             document.getElementById(id).style.display = id === panelId ? 'flex' : 'none';
         });
@@ -6207,6 +6269,10 @@
     function describeLocalGames() {
         document.getElementById('welcome-1p-desc').textContent = LocalGame.describe('1p', 'Practice');
         document.getElementById('welcome-2p-desc').textContent = LocalGame.describe('2p', 'Share one screen');
+        const total = CurlingLessons.LESSONS.length;
+        const done = lessonsDone().length;
+        document.getElementById('welcome-learn-desc').textContent =
+            done === 0 ? 'Quick lessons' : done < total ? `${done} of ${total} done` : 'All done \u2713';
     }
 
     document.getElementById('welcome-1p').addEventListener('click', () => {
@@ -6217,6 +6283,217 @@
     document.getElementById('welcome-2p').addEventListener('click', () => {
         dismissWelcome();
         document.getElementById('mode-2p').click();
+    });
+
+    // --------------------------------------------------------
+    // v143: LEARN TO CURL (the lessons themselves are in lessons.js)
+    // A lesson is one red throw on a prepared sheet, or a few set throws whose
+    // paths stay on the ice to compare. Nothing is saved but which
+    // lessons are done; a game against the computer waits where it was.
+    // --------------------------------------------------------
+    const LESSONS_KEY = 'curling_lessons_done';
+
+    function lessonsDone() {
+        try {
+            const ids = JSON.parse(localStorage.getItem(LESSONS_KEY));
+            return CurlingLessons.LESSONS.filter(l => ids.includes(l.id)).map(l => l.id);
+        } catch (_) { return []; }
+    }
+
+    let lessonPaths = []; // [{ lesson, label, points }] thrown so far in this lesson
+    const EXAMPLE = 'Example';
+
+    // demo: the lesson makes the throw first, to show how it goes
+    function startLesson(lesson, step = 0, demo = false) {
+        // An example stays on the ice while the player tries to match it
+        if (step === 0) lessonPaths = demo ? [] : lessonPaths.filter(p => p.lesson === lesson && p.label === EXAMPLE);
+        LocalGame.park();
+        try { localStorage.setItem('curling_tutorial_done', '1'); } catch (_) { } // the lessons cover those tips
+        for (const id of ['game-over-screen', 'end-summary-overlay']) document.getElementById(id).style.display = 'none';
+        gameState.botMode = false;
+        resetGame();
+        gameState.lesson = lesson;
+        gameState._lessonStep = step;
+        // Late in an end, so the free guard rule stays out of the way
+        gameState.redThrown = 6;
+        gameState.yellowThrown = 7;
+        gameState.hammer = lesson.hammer ? TEAMS.RED : TEAMS.YELLOW;
+        gameState.stones = lesson.stones.map(s => createStone(s.team === 'red' ? TEAMS.RED : TEAMS.YELLOW, s.x, s.y));
+        document.body.classList.add('lesson');
+        gameState._lessonDemo = demo;
+        const { text } = lesson.steps ? lesson.steps[step] : lesson;
+        const preset = demo ? { ...lesson.demo, aim: CurlingLessons.aimFor(lesson.demo.weight, lesson.demo.spin) }
+            : lesson.steps ? lesson.steps[step].preset : lesson.preset;
+        for (const id of lesson.steps || demo ? ['aim', 'spin', 'weight'] : lesson.lock || []) document.body.classList.add('lesson-lock-' + id);
+        updateUI();
+        setupTurnControls();
+        if (preset) {
+            for (const [id, value] of [['aim-slider', preset.aim], ['weight-slider', preset.weight]]) {
+                if (value === undefined) continue;
+                const slider = document.getElementById(id);
+                slider.value = value;
+                slider.dispatchEvent(new Event('input'));
+            }
+            if (preset.spin) document.getElementById(preset.spin > 0 ? 'spin-cw' : 'spin-ccw').click();
+        }
+        if (demo) { deliverStone(); return; }
+        showLessonCard('', text, [['Skip', () => nextLesson(lesson)],
+            ...(lesson.demo ? [['Show me', () => startLesson(lesson, 0, true)]] : [])]);
+    }
+
+    // The rock has stopped (or left play)
+    function finishLesson() {
+        const lesson = gameState.lesson;
+        if (gameState._lessonOver) return;
+        gameState._lessonOver = true;
+        const rock = gameState.deliveredStone;
+        const step = lesson.steps && lesson.steps[gameState._lessonStep];
+        const demo = gameState._lessonDemo;
+        lessonPaths.push({ lesson, label: demo ? EXAMPLE : step ? step.label : '', points: stoneTrail.slice() });
+        if (demo) {
+            showLessonCard('good', lesson.demo.after, [['Show me again', () => startLesson(lesson, 0, true)], ['Your turn', () => startLesson(lesson)]]);
+            return;
+        }
+        if (step && gameState._lessonStep < lesson.steps.length - 1) {
+            showLessonCard('good', step.after, [['Skip', () => nextLesson(lesson)], ['Next', () => startLesson(lesson, gameState._lessonStep + 1)]]);
+            return;
+        }
+        const { ok, text } = step ? { ok: true, text: step.after } : lesson.judge({
+            rock, others: gameState.stones.filter(s => s !== rock), shot: lessonShot(),
+        });
+        if (!ok) {
+            showLessonCard('try', text, [['Skip', () => nextLesson(lesson)], ['Try again', () => startLesson(lesson)]]);
+            return;
+        }
+        const done = lessonsDone();
+        if (!done.includes(lesson.id)) {
+            try { localStorage.setItem(LESSONS_KEY, JSON.stringify([...done, lesson.id])); } catch (_) { }
+        }
+        const last = lesson === CurlingLessons.LESSONS[CurlingLessons.LESSONS.length - 1];
+        showLessonCard('good', last ? text + ' You are ready for a real game.' : text, [
+            ['Again', () => startLesson(lesson)],
+            last ? ['Play the computer', () => document.getElementById('mode-1p').click()] : ['Next lesson', () => nextLesson(lesson)],
+        ]);
+    }
+
+    const lessonShot = () => ({
+        aim: parseFloat(document.getElementById('aim-slider').value),
+        weight: parseFloat(document.getElementById('weight-slider').value),
+        spin: document.getElementById('spin-cw').classList.contains('active') ? 1 : -1,
+    });
+
+    function nextLesson(lesson) {
+        const next = CurlingLessons.LESSONS[CurlingLessons.LESSONS.indexOf(lesson) + 1];
+        if (next) startLesson(next);
+        else showWelcome();
+    }
+
+    // The last button is the main one
+    function showLessonCard(kind, text, buttons) {
+        const card = document.getElementById('lesson-card');
+        card.className = 'show ' + kind;
+        document.getElementById('lesson-text').textContent = text;
+        const row = document.getElementById('lesson-buttons');
+        row.innerHTML = '';
+        buttons.forEach(([label, onClick], i) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = label;
+            btn.className = i === buttons.length - 1 && buttons.length > 1 ? 'main' : '';
+            btn.addEventListener('click', onClick);
+            row.appendChild(btn);
+        });
+    }
+
+    function hideLesson() {
+        document.body.classList.remove('lesson', 'lesson-lock-aim', 'lesson-lock-spin', 'lesson-lock-weight');
+        document.getElementById('lesson-card').className = '';
+    }
+
+    function drawLessonGuides() {
+        const lesson = gameState.lesson;
+        if (!lesson) return;
+        ctx.save();
+        ctx.lineCap = ctx.lineJoin = 'round';
+        // After the throw: where it was aimed, against where it went
+        if (gameState._lessonOver) {
+            const a = lessonShot().aim * Math.PI / 180;
+            ctx.strokeStyle = 'rgba(0, 0, 0, 0.6)';
+            ctx.lineWidth = 2;
+            ctx.setLineDash([8, 6]);
+            ctx.beginPath();
+            ctx.moveTo(toCanvasX(0), toCanvasY(1));
+            ctx.lineTo(toCanvasX(Math.tan(a) * (P.farTeeLine - 1)), toCanvasY(P.farTeeLine));
+            ctx.stroke();
+            ctx.setLineDash([]);
+        }
+        const colors = ['#c62828', '#6a1b9a'];
+        lessonPaths.forEach(({ label, points }, i) => {
+            if (points.length < 2) return;
+            ctx.strokeStyle = ctx.fillStyle = colors[i % colors.length];
+            ctx.lineWidth = 4;
+            ctx.beginPath();
+            points.forEach((p, n) => ctx[n ? 'lineTo' : 'moveTo'](toCanvasX(p.x), toCanvasY(p.y)));
+            ctx.stroke();
+            if (!label) return;
+            // Beside the path, in front of the rings, on the side it curled to
+            const at = points.find(p => p.y > P.farTeeLine - HOUSE.twelveFoot - 0.7) || points[points.length - 1];
+            const right = points[points.length - 1].x >= 0 && label !== 'Fast';
+            ctx.font = 'bold 15px "Segoe UI", system-ui, sans-serif';
+            ctx.textAlign = right ? 'left' : 'right';
+            ctx.fillText(label, toCanvasX(at.x) + (right ? 9 : -9), toCanvasY(at.y));
+        });
+        if (lesson.broom && gameState.phase === 'aiming' && handlePicked()) drawLessonBroom();
+        ctx.restore();
+    }
+
+    // The broom a skip holds as the target: aim here and the rock curls back
+    function drawLessonBroom() {
+        const { aim, weight, spin } = lessonShot();
+        const target = CurlingLessons.aimFor(weight, spin);
+        const x = toCanvasX(Math.tan(target * Math.PI / 180) * (P.farTeeLine - 1));
+        const y = toCanvasY(P.farTeeLine);
+        const on = Math.abs(aim - target) < 0.2;
+        ctx.fillStyle = on ? 'rgba(67, 160, 71, 0.95)' : 'rgba(255, 179, 0, 0.95)';
+        ctx.strokeStyle = '#222';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(x, y, 15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.font = '17px "Segoe UI Emoji", "Apple Color Emoji", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#000';
+        ctx.fillText('\u{1F9F9}', x, y + 1);
+    }
+
+    // Where the rock should stop, marked on the ice until it's thrown
+    function drawLessonZone() {
+        drawLessonGuides();
+        const zone = gameState.lesson && gameState.phase === 'aiming' && gameState.lesson.zone;
+        if (!zone) return;
+        ctx.save();
+        ctx.fillStyle = 'rgba(67, 160, 71, 0.22)';
+        ctx.strokeStyle = '#2e7d32';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        if (zone === 'house') {
+            ctx.arc(toCanvasX(0), toCanvasY(P.farTeeLine), toCanvasLen(HOUSE.twelveFoot + STONE_R), 0, Math.PI * 2);
+        } else {
+            const half = CurlingPhysics.SHEET.width / 2 - STONE_R;
+            const top = toCanvasY(P.farTeeLine - HOUSE.twelveFoot - STONE_R);
+            ctx.rect(toCanvasX(-half), top, toCanvasLen(half * 2), toCanvasY(P.farHogLine) - top);
+            ctx.fill();
+        }
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    document.getElementById('welcome-learn').addEventListener('click', () => {
+        dismissWelcome();
+        const done = lessonsDone();
+        startLesson(CurlingLessons.LESSONS.find(l => !done.includes(l.id)) || CurlingLessons.LESSONS[0]);
     });
 
     // --------------------------------------------------------
