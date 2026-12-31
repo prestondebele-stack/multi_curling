@@ -3296,3 +3296,48 @@ body.online-game #sweep-control { display: none; }
 #visitors-panel th, #visitors-panel td { padding: 6px 5px; text-align: center; border-bottom: 1px solid #334; }
 #visitors-panel th { font-weight: 600; color: #9aa5c0; vertical-align: bottom; }
 #visitors-panel td:first-child { white-space: nowrap; }
+
+/* v143: Learn to Curl */
+#lesson-card {
+    position: absolute;
+    bottom: calc(var(--ice-bottom, 0px) + 10px); /* on the ice, clear of the rings */
+    left: 10px;
+    right: calc(var(--ice-right, 0px) + 10px);
+    max-width: 460px;
+    margin: 0 auto;
+    z-index: 6;
+    display: none;
+    padding: 12px 14px;
+    border-radius: 12px;
+    border-left: 5px solid #42a5f5;
+    color: #fff;
+    background: rgba(10, 10, 30, 0.92);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
+}
+#lesson-card.show { display: block; }
+#lesson-card.good { border-left-color: #66bb6a; }
+#lesson-card.try { border-left-color: #ffb300; }
+#lesson-text { margin: 0; font-size: 15px; line-height: 1.4; }
+#lesson-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+#lesson-buttons button {
+    min-height: 40px;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 8px;
+    color: #cdd6ea;
+    background: rgba(255, 255, 255, 0.1);
+    font: inherit;
+    font-size: 14px;
+    cursor: pointer;
+}
+#lesson-buttons button.main { color: #fff; background: #1565c0; font-weight: 600; }
+/* One idea at a time: no split timer, and no settings for whole games */
+body.lesson #split-watch,
+body.lesson #difficulty-selector,
+body.lesson #ends-selector-local,
+body.lesson #local-new-game,
+body.lesson #split-setting,
+body.lesson #line-bar-setting { display: none !important; }
+body.lesson-preset #aim-control,
+body.lesson-preset #controls-panel .two-col,
+body.lesson-preset #weight-control { opacity: 0.45; pointer-events: none; }

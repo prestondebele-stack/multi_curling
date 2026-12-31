@@ -43,6 +43,12 @@
             <span id="split-note"></span>
         </div>
 
+        <!-- v143: Learn to Curl -->
+        <div id="lesson-card" role="status">
+            <p id="lesson-text"></p>
+            <div id="lesson-buttons"></div>
+        </div>
+
         <!-- Welcome screen - shown on first load -->
         <div id="welcome-screen">
             <div id="welcome-content">
@@ -53,7 +59,7 @@
                     <span id="user-rating" hidden></span>
                     <span id="user-record"></span>
                 </div>
-                <p id="welcome-subtitle">New to curling? Start with the computer.</p>
+                <p id="welcome-subtitle">New to curling? Start with the lessons.</p>
                 <button id="add-name-btn" class="lobby-btn" type="button" style="display:none;">👋 Add your name and flag</button>
                 <div id="home-now" class="home-games" aria-live="polite"></div>
                 <div id="welcome-buttons">
@@ -61,6 +67,11 @@
                         <span class="welcome-btn-icon">🥌</span>
                         <span class="welcome-btn-label">Play a friend</span>
                         <span class="welcome-btn-desc">Send a link</span>
+                    </button>
+                    <button id="welcome-learn" class="welcome-btn">
+                        <span class="welcome-btn-icon">🎓</span>
+                        <span class="welcome-btn-label">Learn to curl</span>
+                        <span class="welcome-btn-desc" id="welcome-learn-desc"></span>
                     </button>
                     <button id="welcome-1p" class="welcome-btn">
                         <span class="welcome-btn-icon">🐧</span>
@@ -453,6 +464,7 @@
         </div>
     </div>
     <script src="physics.js"></script>
+    <script src="lessons.js"></script>
     <script src="bot-engine.js"></script>
     <script src="bot.js"></script>
     <script src="network.js"></script>

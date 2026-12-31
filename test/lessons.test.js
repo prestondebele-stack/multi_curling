@@ -1,0 +1,55 @@
+// Learn to Curl: following a lesson's own advice must pass it, and the usual
+// beginner misses must get the right hint.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Physics = require('../physics.js');
+const { LESSONS } = require('../lessons.js');
+
+const { STONE, POSITIONS } = Physics;
+const rock = (team, x, y) => ({ team, x, y, vx: 0, vy: 0, omega: 0, angle: 0, active: true, moving: false });
+
+// Same rules for leaving play as the game
+function play(id, { weight, aim = 0, spin = 1, sweep = 'none' }) {
+    const lesson = LESSONS.find((l) => l.id === id);
+    const v = Physics.weightToSpeed(weight), a = aim * Math.PI / 180;
+    const thrown = { ...rock('red', 0, 1), vx: v * Math.sin(a), vy: v * Math.cos(a), omega: Physics.rotationsToAngularVelocity(2.5, v) * spin, moving: true };
+    const others = lesson.stones.map((s) => rock(s.team, s.x, s.y));
+    const off = (s) => { s.active = false; s.moving = false; s.vx = s.vy = 0; };
+    let moving = true;
+    while (moving) {
+        const before = others.map((s) => s.moving);
+        moving = Physics.simulate([thrown, ...others], 1 / 240, sweep);
+        if (others.some((s, i) => s.moving && !before[i])) thrown.hasHitStone = true;
+        for (const s of [thrown, ...others]) {
+            if (s.active && (s.y > POSITIONS.farBackLine + STONE.radius || Math.abs(s.x) > POSITIONS.halfWidth - STONE.radius)) off(s);
+        }
+    }
+    if (!thrown.hasHitStone && thrown.y - STONE.radius < POSITIONS.farHogLine) off(thrown);
+    return lesson.judge({ rock: thrown, others });
+}
+
+test('lessons: doing what the lesson says passes it, with either handle', () => {
+    for (const spin of [1, -1]) {
+        for (const weight of [20, 23, 26]) assert.ok(play('guard', { weight, spin }).ok, `guard ${weight}`);
+        for (const weight of [29, 32, 35]) assert.ok(play('draw', { weight, aim: -2.5 * spin, spin }).ok, `draw ${weight}`);
+        for (const weight of [56, 65, 74]) assert.ok(play('takeout', { weight, aim: -1 * spin, spin }).ok, `takeout ${weight}`);
+    }
+    assert.ok(play('hammer', { weight: 32, aim: -2.5 }).ok);
+});
+
+test('lessons: the sweeping lesson needs the sweep', () => {
+    const { preset } = LESSONS.find((l) => l.id === 'sweep');
+    assert.ok(!play('sweep', preset).ok);
+    assert.ok(play('sweep', { ...preset, sweep: 'hard' }).ok);
+});
+
+test('lessons: a miss says what to change', () => {
+    assert.match(play('guard', { weight: 5 }).text, /more weight/);
+    assert.match(play('guard', { weight: 32 }).text, /less weight/);
+    assert.match(play('draw', { weight: 24, aim: -2.5 }).text, /more weight/);
+    assert.match(play('draw', { weight: 45, aim: -2.5 }).text, /less weight/);
+    assert.match(play('takeout', { weight: 65, aim: 1 }).text, /more left/);
+    assert.match(play('takeout', { weight: 65, aim: -4 }).text, /more right/);
+    assert.match(play('takeout', { weight: 0 }).text, /more weight/);
+    assert.match(play('hammer', { weight: 30, aim: -4 }).text, /closer/);
+});

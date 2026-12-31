@@ -1,11 +1,12 @@
 // Service Worker for Online Curling PWA
-const CACHE_NAME = 'curling-v142';
+const CACHE_NAME = 'curling-v143';
 const ASSETS = [
     './',
     './index.html',
     './style.css',
     './physics.js',
     './physics-worker.js',
+    './lessons.js',
     './bot-engine.js',
     './bot.js',
     './network.js',
