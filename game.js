@@ -508,6 +508,7 @@
                 PushSetup.init();
                 return;
             }
+            if (msg.type === 'open_friends') openFriendsFromAlert();
             if (msg.type === 'open_game' && msg.gameCode) {
                 openFromAlert(String(msg.gameCode).toUpperCase(), msg.kind === 'invite');
             }
@@ -529,6 +530,36 @@
         document.getElementById('controls-panel').classList.remove('bot-disabled');
     }
 
+    // v140: Online, every throw starts fresh: no handle picked, weight at the
+    // far left, so nothing carries over from the last shot (or from watching the
+    // opponent's). Once per turn, so a reconnect keeps what was already chosen.
+    let _freshThrowKey = '';
+
+    function handlePicked() {
+        return !!document.querySelector('.spin-btn.active');
+    }
+
+    function setThrowControls({ weight, handle }) {
+        const set = (id, value) => {
+            const slider = document.getElementById(id);
+            slider.value = value;
+            slider.dispatchEvent(new Event('input')); // updates its label
+        };
+        set('aim-slider', 0);
+        set('weight-slider', weight);
+        set('spin-amount-slider', 2.5);
+        document.getElementById('spin-cw').classList.toggle('active', handle === 'in');
+        document.getElementById('spin-ccw').classList.remove('active');
+        document.getElementById('spin-value').textContent = handle === 'in' ? 'In-turn' : 'Pick In or Out';
+    }
+
+    function freshThrowControls() {
+        const key = [gameState.roomCode, gameState.currentEnd, gameState.redThrown, gameState.yellowThrown].join(':');
+        if (key === _freshThrowKey) return;
+        _freshThrowKey = key;
+        setThrowControls({ weight: 0, handle: null });
+    }
+
     // Set up throw controls based on whose turn it is.
     // v130: Online — THROW is enabled only when it's really our turn, nothing is
     // in flight, and the socket is up. No more "verify" gate that could stick.
@@ -540,9 +571,12 @@
             if (canThrow) {
                 const connected = CurlingNetwork.isConnected();
                 enableControlsForHuman();
+                freshThrowControls();
+                const picked = handlePicked();
+                document.getElementById('spin-buttons').classList.toggle('pick', !picked);
                 throwBtn.style.display = '';
-                throwBtn.disabled = !connected;
-                throwBtn.textContent = connected ? 'THROW' : 'RECONNECTING...';
+                throwBtn.disabled = !connected || !picked;
+                throwBtn.textContent = !connected ? 'RECONNECTING...' : picked ? 'THROW' : 'PICK IN OR OUT';
                 throwBtn.classList.toggle('connecting', !connected);
                 const key = gameState._lastEpoch + ':' + gameState._lastSeq;
                 if (gameState._turnNotifiedKey !== key) {
@@ -552,6 +586,7 @@
                 refreshShotTools();
             } else {
                 disableControlsForBot();
+                document.getElementById('spin-buttons').classList.remove('pick');
                 throwBtn.disabled = true;
                 throwBtn.textContent = 'THROW';
                 throwBtn.classList.remove('connecting');
@@ -1377,6 +1412,7 @@
     // The player's throw: through the line bar when it's in play
     function throwStone() {
         if (isBotTurn()) return deliverStone();
+        if (gameState.onlineMode && !handlePicked()) return; // Enter key too
         const weight = parseFloat(document.getElementById('weight-slider').value);
         if (!LineBar.start(weight, (miss) => deliverStone(miss))) deliverStone();
     }
@@ -1662,15 +1698,9 @@
         let redLabel = 'Red';
         let yellowLabel = 'Yellow';
         if (gameState.onlineMode) {
-            const myName = localStorage.getItem('curling_username') || 'You';
-            const oppName = gameState.opponentInfo ? gameState.opponentInfo.username : 'Guest';
-            if (gameState.myTeam === TEAMS.RED) {
-                redLabel = myName;
-                yellowLabel = oppName;
-            } else {
-                redLabel = oppName;
-                yellowLabel = myName;
-            }
+            const mine = myName() || 'You';
+            const theirs = nameOfOpponent('Guest');
+            [redLabel, yellowLabel] = gameState.myTeam === TEAMS.RED ? [mine, theirs] : [theirs, mine];
         }
 
         finalScores.innerHTML = `
@@ -1807,6 +1837,17 @@
     // --------------------------------------------------------
     function updateUI() {
         refreshShotTools();
+        if (!gameState.onlineMode) {
+            // Back from an online game: local play always has a handle picked
+            _freshThrowKey = '';
+            if (!handlePicked()) {
+                document.getElementById('spin-buttons').classList.remove('pick');
+                const throwBtn = document.getElementById('throw-btn');
+                throwBtn.textContent = 'THROW';
+                throwBtn.classList.remove('connecting');
+                setThrowControls({ weight: 32, handle: 'in' });
+            }
+        }
         const teamLabel = document.getElementById('current-team-label');
         const stonesLabel = document.getElementById('stones-remaining');
 
@@ -3630,12 +3671,14 @@
         document.getElementById('spin-cw').classList.add('active');
         document.getElementById('spin-ccw').classList.remove('active');
         document.getElementById('spin-value').textContent = 'In-turn';
+        if (gameState.onlineMode) setupTurnControls();
     });
 
     document.getElementById('spin-ccw').addEventListener('click', () => {
         document.getElementById('spin-ccw').classList.add('active');
         document.getElementById('spin-cw').classList.remove('active');
         document.getElementById('spin-value').textContent = 'Out-turn';
+        if (gameState.onlineMode) setupTurnControls();
     });
 
     // Sweep buttons
@@ -4039,7 +4082,7 @@
 
     // One panel at a time, over the home screen
     function showLobbyPanel(panelId) {
-        const panels = ['lobby-opening-panel', 'lobby-queue-panel', 'lobby-starting-panel', 'auth-panel', 'lobby-friends-panel', 'lobby-leaderboard-panel', 'lobby-history-panel', 'lobby-best-shots-panel', 'play-friend-panel'];
+        const panels = ['lobby-opening-panel', 'lobby-queue-panel', 'lobby-starting-panel', 'auth-panel', 'lobby-friends-panel', 'lobby-leaderboard-panel', 'lobby-history-panel', 'lobby-best-shots-panel', 'play-friend-panel', 'name-panel'];
         panels.forEach(id => {
             document.getElementById(id).style.display = id === panelId ? 'flex' : 'none';
         });
@@ -4113,6 +4156,14 @@
         );
     }
 
+    // v140: "🇺🇸 Brian D." with @brian22 under it, so two Brians are never mixed
+    // up. The server only lets letters into names, so they are safe in HTML.
+    const withFlag = (p) => (countryToFlag(p.country) + ' ' + (p.name || p.username || '')).trim();
+    const who = (p) => `<span class="who">${withFlag(p)}${p.username && p.name && p.name !== p.username ? `<small>@${p.username}</small>` : ''}</span>`;
+    const whoText = (p) => withFlag(p) + (p.name && p.name !== p.username ? ` (@${p.username})` : '');
+    const myName = () => localStorage.getItem('curling_name') || localStorage.getItem('curling_username');
+    const nameOfOpponent = (fallback) => gameState.opponentInfo ? gameState.opponentInfo.name || gameState.opponentInfo.username : fallback;
+
     // v118: Format timestamp as relative date string
     function formatRelativeDate(dateStr) {
         const now = new Date();
@@ -4130,7 +4181,6 @@
     }
 
     function updateScoreboardNames() {
-        const myName = localStorage.getItem('curling_username') || null;
         const myCountry = localStorage.getItem('curling_country') || '';
         const oppInfo = gameState.opponentInfo;
         const myTeam = gameState.myTeam;
@@ -4147,8 +4197,8 @@
 
         const myFlag = countryToFlag(myCountry);
         const oppFlag = countryToFlag(oppInfo ? oppInfo.country : '');
-        const myLabel = myFlag + (myName ? ' ' + myName + ' (you)' : ' You');
-        const oppLabel = oppFlag + (oppInfo ? ' ' + oppInfo.username : ' Guest');
+        const myLabel = myFlag + (myName() ? ' ' + myName() + ' (you)' : ' You');
+        const oppLabel = oppFlag + ' ' + nameOfOpponent('Guest');
 
         const myEl = myTeam === TEAMS.RED ? redNameEl : yellowNameEl;
         const oppEl = myTeam === TEAMS.RED ? yellowNameEl : redNameEl;
@@ -4175,8 +4225,7 @@
             return;
         }
 
-        const flag = countryToFlag(opponent.country || '');
-        nameLabel.textContent = flag + (flag ? ' ' : '') + opponent.username;
+        nameLabel.innerHTML = who(opponent);
         if (opponent.rank) {
             rankBadge.textContent = opponent.rank.name;
             rankBadge.style.background = opponent.rank.color;
@@ -4194,14 +4243,12 @@
             return;
         }
 
-        const myName = localStorage.getItem('curling_username') || 'You';
         const myCountry = localStorage.getItem('curling_country') || '';
         const oppInfo = gameState.opponentInfo;
-        const oppName = oppInfo ? oppInfo.username : 'Guest';
         const myFlag = countryToFlag(myCountry);
         const oppFlag = countryToFlag(oppInfo ? oppInfo.country : '');
 
-        let html = `<span style="color:#fff">${myFlag} ${myName}</span> <span>vs</span> <span style="color:#fff">${oppFlag} ${oppName}</span>`;
+        let html = `<span style="color:#fff">${myFlag} ${myName() || 'You'}</span> <span>vs</span> <span style="color:#fff">${oppFlag} ${nameOfOpponent('Guest')}</span>`;
         if (oppInfo && oppInfo.rank) {
             html += ` <span class="rank-badge" style="background:${oppInfo.rank.color}">${oppInfo.rank.name}</span>`;
         }
@@ -4235,7 +4282,7 @@
             const rankHtml = f.rank ? `<span class="rank-badge friend-rank" style="background:${f.rank.color}">${f.rank.name}</span>` : '';
             return `<div class="friend-item" data-user-id="${f.userId}">
                 <div class="friend-status-dot ${f.status}"></div>
-                <span class="friend-name">${f.username}</span>
+                <span class="friend-name">${who(f)}</span>
                 ${rankHtml}
                 <span class="friend-status-text">${statusLabel}</span>
                 <button class="friend-invite-btn" data-user-id="${f.userId}">Invite</button>
@@ -4253,7 +4300,8 @@
         container.querySelectorAll('.friend-remove-btn').forEach(btn => {
             btn.addEventListener('click', () => {
                 const userId = parseInt(btn.dataset.userId);
-                CurlingNetwork.removeFriend(userId);
+                const friend = friendsList.find(f => f.userId === userId);
+                if (friend && confirm('Remove ' + (friend.name || friend.username) + ' from your friends?')) CurlingNetwork.removeFriend(userId);
             });
         });
     }
@@ -4271,7 +4319,6 @@
             const pos = i + 1;
             const posClass = pos <= 3 ? `podium-${pos}` : '';
             const selfClass = p.isSelf ? 'leaderboard-self' : '';
-            const country = p.country ? countryToFlag(p.country) + ' ' : '';
             const record = `${p.wins}W ${p.losses}L`;
             const badgeTextColor = (p.rank.color === '#ffd54f' || p.rank.color === '#e0e0e0') ? '#333' : '#fff';
 
@@ -4288,7 +4335,7 @@
 
             return `<div class="leaderboard-row ${selfClass} ${posClass}">
                 <span class="lb-pos">${pos}</span>
-                <span class="lb-name">${country}${p.username}</span>
+                <span class="lb-name">${who(p)}</span>
                 <span class="rank-badge" style="background:${p.rank.color};color:${badgeTextColor}">${p.rank.name}</span>
                 <span class="lb-rating">${p.rating}</span>
                 <span class="lb-record">${record}</span>
@@ -4322,7 +4369,7 @@
 
             return `<div class="history-row history-${resultClass}">
                 <span class="history-result ${resultClass}">${resultLabel}</span>
-                <span class="history-opp">${g.oppUsername}
+                <span class="history-opp">${who({ username: g.oppUsername, name: g.oppName, country: g.oppCountry })}
                     <span class="rank-badge" style="background:${badgeColor};color:${badgeText}">${g.oppRank.name}</span>
                 </span>
                 <span class="history-score">${g.myScore} - ${g.oppScore}</span>
@@ -4367,7 +4414,7 @@
 
             return `<div class="best-shot-row">
                 <span class="bs-rank${rankClass}">#${rank}</span>
-                <span class="bs-name">${shot.username}
+                <span class="bs-name">${who(shot)}
                     <span class="rank-badge" style="background:${badgeColor};color:${badgeText}">${badgeName}</span>
                 </span>
                 <span class="bs-votes">${shot.voteCount}\u2B50</span>
@@ -4426,6 +4473,7 @@
         const ends = (g.totalEnds || 4) + ' ends';
         const wantsYou = g.isPendingInvite || g.isMyTurn;
         const message = g.unread && g.unread.length ? `<small class="home-game-message">\u{1F4AC} ${g.unread[g.unread.length - 1]}</small>` : '';
+        const opponent = who({ username: g.opponentUsername, name: g.opponentName, country: g.opponentCountry });
         const card = (title, sub, act, label, x, xLabel) => `<div class="home-game${wantsYou ? ' wants-you' : ''}">
                 <button type="button" class="home-game-main" data-act="${act}" data-code="${g.gameCode}">
                     <span class="home-game-text"><strong>${title}</strong><small>${sub}</small>${message}</span>
@@ -4433,27 +4481,37 @@
                 </button>
                 <button type="button" class="home-game-x" data-act="${x}" data-code="${g.gameCode}" aria-label="${xLabel}" title="${xLabel}">\u2715</button>
             </div>`;
-        if (g.isPendingInvite) return card(g.opponentName || 'Someone', 'Invited you \u00B7 ' + ends, 'join', 'Play', 'decline', 'Decline invite');
+        if (g.isPendingInvite) return card(g.opponentName ? opponent : 'Someone', 'Invited you \u00B7 ' + ends, 'join', 'Play', 'decline', 'Decline invite');
         if (g.isWaiting) {
-            return card(g.invitedUsername || 'Your invite link', (g.invitedUsername ? 'Has not answered yet' : 'Nobody has joined yet') + ' \u00B7 ' + ends,
+            return card(g.invitedUsername ? who({ username: g.invitedUsername, name: g.invitedName, country: g.invitedCountry }) : 'Your invite link', (g.invitedUsername ? 'Has not answered yet' : 'Nobody has joined yet') + ' \u00B7 ' + ends,
                 'share', 'Send link', 'cancel', 'Cancel this game');
         }
         const [mine, theirs] = g.myTeam === 'red' ? [g.redScore, g.yellowScore] : [g.yellowScore, g.redScore];
         const dot = `<span class="presence-dot" style="background:${g.opponentOnline ? '#4caf50' : '#888'}"></span>`;
-        return card(dot + (g.opponentName || 'Opponent'),
+        return card(dot + (g.opponentName ? opponent : 'Opponent'),
             `End ${g.currentEnd || 1} of ${g.totalEnds || 4} \u00B7 You ${mine || 0}\u2013${theirs || 0}` + (g.isMyTurn ? '' : ` \u00B7 ${timeAgo(g.lastMoveAt)}`),
             'play', g.isMyTurn ? 'Play' : 'Their turn', 'forfeit', 'Forfeit this game');
     }
 
+    const friendRequestCard = (r) => `<div class="home-game wants-you">
+                <button type="button" class="home-game-main" data-act="friend-yes" data-code="${r.id}">
+                    <span class="home-game-text"><strong>${who(r)}</strong><small>Wants to be your friend</small></span>
+                    <span class="home-game-go">Accept</span>
+                </button>
+                <button type="button" class="home-game-x" data-act="friend-no" data-code="${r.id}" aria-label="Decline friend request" title="Decline friend request">\u2715</button>
+            </div>`;
+
     function renderHomeGames() {
         const games = isSignedIn() ? myGamesList : [];
+        const requests = isSignedIn() ? pendingRequests.incoming : [];
         const section = (title, list) => list.length ? `<h2>${title}</h2>` + list.map(homeCard).join('') : '';
         const active = games.filter(g => !g.isPendingInvite && !g.isWaiting);
         document.getElementById('home-now').innerHTML =
-            section('Invites', games.filter(g => g.isPendingInvite)) + section('Your turn', active.filter(g => g.isMyTurn));
+            section('Invites', games.filter(g => g.isPendingInvite)) + section('Your turn', active.filter(g => g.isMyTurn)) +
+            (requests.length ? '<h2>Friend requests</h2>' + requests.map(friendRequestCard).join('') : '');
         document.getElementById('home-waiting').innerHTML =
             section('Waiting', [...active.filter(g => !g.isMyTurn), ...games.filter(g => g.isWaiting)]);
-        document.getElementById('welcome-subtitle').style.display = games.length ? 'none' : '';
+        document.getElementById('welcome-subtitle').style.display = games.length || requests.length ? 'none' : '';
     }
 
     function onHomeGameTap(e) {
@@ -4465,6 +4523,8 @@
             renderHomeGames();
         };
         switch (btn.dataset.act) {
+            case 'friend-yes': btn.disabled = true; whenSignedIn(() => CurlingNetwork.acceptFriendRequest(parseInt(code))); break;
+            case 'friend-no': btn.disabled = true; whenSignedIn(() => CurlingNetwork.denyFriendRequest(parseInt(code))); break;
             case 'join': openFromAlert(code, true); break;
             case 'play': openFromAlert(code, false); break;
             case 'share': shareGameLink(code).then(result => {
@@ -4494,7 +4554,10 @@
     function updateHomeAccount() {
         const on = isSignedIn();
         document.getElementById('user-info-bar').style.display = on ? 'flex' : 'none';
-        document.getElementById('logged-in-as').textContent = localStorage.getItem('curling_username') || '';
+        document.getElementById('logged-in-as').textContent = on ? whoText({
+            username: localStorage.getItem('curling_username'), name: localStorage.getItem('curling_name'), country: localStorage.getItem('curling_country'),
+        }) : '';
+        if (!on) document.getElementById('add-name-btn').style.display = 'none';
         document.getElementById('home-log-in').style.display = on ? 'none' : '';
         document.getElementById('auth-logout').style.display = on ? '' : 'none';
         PushSetup.updateButtons();
@@ -4548,7 +4611,7 @@
     // Someone opened a friend's link signed out: say who invited them and what to do
     function showInviteGreeting(from) {
         document.getElementById('join-invite-title').textContent = '\u{1F94C} ' + (from || 'A friend') + ' wants to play you at curling!';
-        document.getElementById('join-invite-text').textContent = "Pick a username and password and you're in the game. It's free.";
+        document.getElementById('join-invite-text').textContent = "Sign up and you're in the game. It's free.";
         document.getElementById('join-invite-banner').style.display = 'block';
         if (!from) goOnline().then(() => CurlingNetwork.sendGetInvite(_pendingJoinCode)).catch(() => { /* whenSignedIn says so */ });
     }
@@ -4628,7 +4691,7 @@
         const order = { online: 0, in_game: 1, offline: 2 };
         list.innerHTML = [...friendsList].sort((a, b) => order[a.status] - order[b.status]).map(f => `<div class="friend-item">
                 <div class="friend-status-dot ${f.status}"></div>
-                <span class="friend-name">${f.username}</span>
+                <span class="friend-name">${who(f)}</span>
                 <button class="friend-invite-btn" data-user-id="${f.userId}">Invite</button>
             </div>`).join('');
         list.querySelectorAll('.friend-invite-btn').forEach(btn => btn.addEventListener('click', () => {
@@ -4639,6 +4702,7 @@
 
     function renderPendingRequests(incoming, outgoing) {
         pendingRequests = { incoming, outgoing };
+        renderHomeGames();
         const section = document.getElementById('friend-requests-section');
         const container = document.getElementById('friend-requests-list');
 
@@ -4652,14 +4716,15 @@
         let html = '';
         incoming.forEach(req => {
             html += `<div class="friend-request-item">
-                <span class="request-name">${req.username}</span>
+                <span class="request-name">${who(req)}</span>
+                <small>wants to be your friend</small>
                 <button class="request-accept-btn" data-user-id="${req.id}">Accept</button>
                 <button class="request-deny-btn" data-user-id="${req.id}">Deny</button>
             </div>`;
         });
         outgoing.forEach(req => {
             html += `<div class="friend-request-item">
-                <span class="request-name">${req.username}</span>
+                <span class="request-name">${who(req)}</span>
                 <span style="color:#888;font-size:11px;">Pending</span>
             </div>`;
         });
@@ -4820,7 +4885,7 @@
             const presets = document.querySelectorAll('.chat-preset');
             presets.forEach(b => { b.disabled = true; });
             setTimeout(() => presets.forEach(b => { b.disabled = false; }), 1200);
-            const username = localStorage.getItem('curling_username') || 'You';
+            const username = myName() || 'You';
             showChatToast(text, username);
             chatPopup.style.display = 'none';
         });
@@ -4879,6 +4944,7 @@
     });
 
     function animateOpponentSliders(aim, weight, spinDir, spinAmount, callback) {
+        _freshThrowKey = ''; // these are the opponent's settings, never ours
         if (spinDir >= 0) {
             document.getElementById('spin-cw').classList.add('active');
             document.getElementById('spin-ccw').classList.remove('active');
@@ -4900,6 +4966,9 @@
         const startSpin = parseFloat(spinAmountSlider.value);
 
         function tick(now) {
+            // Frames pause while the app is in the background: don't finish
+            // the opponent's animation on top of our own turn
+            if (!gameState._opponentThrowPending) return;
             const t = Math.min(1, (now - startTime) / duration);
             const ease = t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
 
@@ -5369,22 +5438,24 @@
             renderPendingRequests(pendingRequests.incoming, pendingRequests.outgoing);
         });
 
-        CurlingNetwork.onFriendRequestSent(() => {
+        CurlingNetwork.onFriendRequestSent((to) => {
             const successEl = document.getElementById('friend-add-success');
-            successEl.textContent = 'Friend request sent!';
+            successEl.textContent = 'Friend request sent to ' + whoText(to) + '. You\u2019ll hear when they accept.';
             successEl.style.display = 'block';
             document.getElementById('friend-add-error').style.display = 'none';
             document.getElementById('friend-username-input').value = '';
-            setTimeout(() => { successEl.style.display = 'none'; }, 3000);
+            setTimeout(() => { successEl.style.display = 'none'; }, 6000);
             CurlingNetwork.getPendingRequests();
         });
 
-        CurlingNetwork.onFriendRequestReceived(({ fromUsername }) => {
+        CurlingNetwork.onFriendRequestReceived((from) => {
+            showLobbyToast('\u{1F91D} ' + whoText(from) + ' wants to be your friend' + (homeOpen ? '' : '. Answer on the home screen.'), 8000);
             // Refresh pending requests to update badge and list
             CurlingNetwork.getPendingRequests();
         });
 
-        CurlingNetwork.onFriendRequestAccepted(({ friendId, friendUsername }) => {
+        CurlingNetwork.onFriendRequestAccepted((friend) => {
+            showLobbyToast('\u{1F91D} You and ' + whoText(friend) + ' are now friends!', 6000);
             // Refresh both lists
             CurlingNetwork.getFriendsList();
             CurlingNetwork.getPendingRequests();
@@ -5402,9 +5473,10 @@
             setTimeout(() => { errEl.style.display = 'none'; }, 4000);
         });
 
-        CurlingNetwork.onFriendRemoved(({ friendId }) => {
+        CurlingNetwork.onFriendRemoved(({ userId: friendId }) => {
             friendsList = friendsList.filter(f => f.userId !== friendId);
             renderFriendsList(friendsList);
+            renderPlayFriendList();
         });
 
         CurlingNetwork.onFriendPresence(({ userId, status }) => {
@@ -5464,7 +5536,7 @@
                 gameState.opponentConnected = online;
                 updateScoreboardNames();
                 if (!gameState.isAsync && was !== online) {
-                    const name = gameState.opponentInfo ? gameState.opponentInfo.username : 'Opponent';
+                    const name = nameOfOpponent('Opponent');
                     showGameToast(online ? name + ' is back' : name + ' stepped away — we’ll notify them when it’s their turn', online ? 2500 : 4500);
                 }
             }
@@ -5530,7 +5602,7 @@
             // Sent while we were away: say the latest one, once
             const latest = messages.filter(m => m.unread).pop();
             if (latest && latest.id > chatSeenId && !chatOpen() && gameState.onlineMode) {
-                showChatToast(latest.text, gameState.opponentInfo ? gameState.opponentInfo.username : 'Opponent');
+                showChatToast(latest.text, nameOfOpponent('Opponent'));
             }
             if (latest) chatSeenId = Math.max(chatSeenId, latest.id);
             renderChat();
@@ -5594,6 +5666,8 @@
             localStorage.removeItem('curling_token');
             localStorage.removeItem('curling_username');
             localStorage.removeItem('curling_country');
+            localStorage.removeItem('curling_name');
+            pendingRequests = { incoming: [], outgoing: [] };
             localStorage.removeItem('curling_my_games');
             myGamesList = [];
             signedInNow = false;
@@ -5620,10 +5694,21 @@
                 if (profile.rank) {
                     updateRankBadge(profile.rank);
                 }
-                if (profile.country) {
-                    localStorage.setItem('curling_country', profile.country);
-                }
+                localStorage.setItem('curling_country', profile.country || '');
+                localStorage.setItem('curling_name', profile.name || '');
+                myProfile = profile;
+                updateHomeAccount();
+                // Accounts from before v140: ask once for what others will see
+                document.getElementById('add-name-btn').style.display = profile.first_name && profile.country ? 'none' : '';
             }
+        });
+
+        CurlingNetwork.onProfileSaved(({ profile, error }) => {
+            document.getElementById('name-save-btn').disabled = false;
+            if (error) { showNameError(error); return; }
+            CurlingNetwork.sendGetProfile();
+            showLobbyToast('Saved. Other players see you as ' + whoText(profile) + '.', 5000);
+            if (lobbyPanelOpen('name-panel')) showWelcome();
         });
 
         CurlingNetwork.onRatingUpdate(({ rank }) => {
@@ -5684,6 +5769,8 @@
             document.getElementById('auth-skip').style.display = 'none';
             document.getElementById('auth-error').style.display = 'none';
             document.getElementById('google-username-form').style.display = 'flex';
+            document.getElementById('google-first-name').value = firstName || '';
+            document.getElementById('google-last-name').value = lastName || '';
             // Pre-fill username suggestion from Google first name
             const suggestion = (firstName || name || '').replace(/[^a-zA-Z0-9_]/g, '').substring(0, 20);
             if (suggestion.length >= 3) {
@@ -5762,11 +5849,78 @@
     // --------------------------------------------------------
     // FRIENDS & INVITE BUTTON HANDLERS
     // --------------------------------------------------------
-    homeButton('lobby-friends', () => {
+    function showFriends() {
         showLobbyPanel('lobby-friends-panel');
         CurlingNetwork.getFriendsList();
         CurlingNetwork.getPendingRequests();
+    }
+    homeButton('lobby-friends', showFriends);
+
+    // From a friend alert. A game on screen is kept in My Games.
+    function openFriendsFromAlert() {
+        if (gameState.onlineMode) {
+            if (!gameState.persisted) return;
+            exitGame();
+        }
+        whenSignedIn(showFriends);
+    }
+
+    // --------------------------------------------------------
+    // v140: YOUR NAME AND FLAG
+    // --------------------------------------------------------
+    const COUNTRIES = ('AD AE AF AG AL AM AO AR AT AU AZ BA BB BD BE BF BG BH BI BJ BN BO BR BS BT BW BY BZ CA CD CF CG CH CI CL CM CN CO CR CU CV CY CZ ' +
+        'DE DJ DK DM DO DZ EC EE EG ER ES ET FI FJ FM FO FR GA GB GD GE GH GL GM GN GQ GR GT GW GY HK HN HR HT HU ID IE IL IN IQ IR IS IT JM JO JP ' +
+        'KE KG KH KI KM KN KP KR KW KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MG MH MK ML MM MN MR MT MU MV MW MX MY MZ NA NE NG NI NL NO NP NR NZ ' +
+        'OM PA PE PG PH PK PL PR PS PT PW PY QA RO RS RU RW SA SB SC SD SE SG SI SK SL SM SN SO SR SS ST SV SY SZ TD TG TH TJ TL TM TN TO TR TT TV TW TZ ' +
+        'UA UG US UY UZ VA VC VE VN VU WS XK YE ZA ZM ZW').split(' ');
+
+    // Every country by name, starting on the one this device is set to.
+    // SC is Scotland here (a curling nation), as it has been since the start.
+    for (const id of ['reg-country', 'google-country', 'name-country']) {
+        const select = document.getElementById(id);
+        let names = null;
+        try { names = new Intl.DisplayNames(['en'], { type: 'region' }); } catch (_) { /* old browser: codes */ }
+        const label = (c) => c === 'SC' ? 'Scotland' : names ? names.of(c) : c;
+        COUNTRIES.map(c => [c, label(c)]).sort((a, b) => a[1].localeCompare(b[1])).forEach(([c, text]) => {
+            select.add(new Option(countryToFlag(c) + ' ' + text, c));
+        });
+        const here = ((navigator.language || '').match(/-([A-Z]{2})\b/) || [])[1];
+        if (here !== 'SC' && COUNTRIES.includes(here)) select.value = here;
+    }
+
+    let myProfile = null;
+
+    function showNameError(message) {
+        const el = document.getElementById('name-error');
+        el.textContent = message || '';
+        el.style.display = message ? 'block' : 'none';
+    }
+
+    function showNamePanel() {
+        const p = myProfile || {};
+        document.getElementById('name-first').value = p.first_name || '';
+        document.getElementById('name-last').value = p.last_name || '';
+        if (p.country) document.getElementById('name-country').value = p.country;
+        document.getElementById('name-save-btn').disabled = false;
+        showNameError('');
+        showLobbyPanel('name-panel');
+    }
+    homeButton('add-name-btn', showNamePanel);
+    homeButton('logged-in-as', showNamePanel);
+    document.getElementById('name-back').addEventListener('click', () => showWelcome());
+    document.getElementById('name-save-btn').addEventListener('click', () => {
+        const [first, last, country] = ['name-first', 'name-last', 'name-country'].map(id => document.getElementById(id).value.trim());
+        const missing = missingName(first, country);
+        showNameError(missing);
+        if (missing) return;
+        document.getElementById('name-save-btn').disabled = true;
+        whenSignedIn(() => CurlingNetwork.sendUpdateProfile(first, last, country));
     });
+
+    // What a new player still has to fill in, or ''
+    function missingName(first, country) {
+        return !/\p{L}/u.test(first) ? 'Enter your first name' : !country ? 'Pick your country' : '';
+    }
 
     document.getElementById('lobby-friends-back').addEventListener('click', () => {
         showWelcome();
@@ -5860,7 +6014,7 @@
             item.className = 'friend-search-item';
             const nameSpan = document.createElement('span');
             nameSpan.className = 'search-result-name';
-            nameSpan.textContent = user.username;
+            nameSpan.innerHTML = who(user);
             item.appendChild(nameSpan);
             if (user.rank) {
                 const badge = document.createElement('span');
@@ -5965,6 +6119,12 @@
             document.getElementById('auth-error').style.display = 'block';
             return;
         }
+        const missing = missingName(firstName, country);
+        if (missing) {
+            document.getElementById('auth-error').textContent = missing;
+            document.getElementById('auth-error').style.display = 'block';
+            return;
+        }
         if (!!securityQuestion !== !!securityAnswer) {
             document.getElementById('auth-error').textContent = 'Password recovery needs both a question and an answer';
             document.getElementById('auth-error').style.display = 'block';
@@ -5983,6 +6143,14 @@
     document.getElementById('google-username-submit').addEventListener('click', () => {
         const username = document.getElementById('google-username').value.trim();
         const country = document.getElementById('google-country').value;
+        const firstName = document.getElementById('google-first-name').value.trim();
+        const lastName = document.getElementById('google-last-name').value.trim();
+        const missing = missingName(firstName, country);
+        if (missing) {
+            document.getElementById('auth-error').textContent = missing;
+            document.getElementById('auth-error').style.display = 'block';
+            return;
+        }
         if (!username || username.length < 3 || username.length > 20) {
             document.getElementById('auth-error').textContent = 'Username must be 3-20 characters';
             document.getElementById('auth-error').style.display = 'block';
@@ -5994,7 +6162,7 @@
             return;
         }
         document.getElementById('auth-error').style.display = 'none';
-        sendWhenOnline(() => CurlingNetwork.sendGoogleRegister(_googleCredential, username, country));
+        sendWhenOnline(() => CurlingNetwork.sendGoogleRegister(_googleCredential, username, country, firstName, lastName));
     });
 
     document.getElementById('google-username').addEventListener('keydown', (e) => {
@@ -6076,6 +6244,8 @@
         localStorage.removeItem('curling_token');
         localStorage.removeItem('curling_username');
         localStorage.removeItem('curling_country');
+        localStorage.removeItem('curling_name');
+        myProfile = null;
         localStorage.removeItem('curling_my_games');
         CurlingNetwork.disconnect();
         signedInNow = false;
@@ -6151,6 +6321,7 @@
     // GAMES OPENED FROM OUTSIDE
     // ?join=CODE  a friend's link, or an invite alert
     // ?game=CODE  an alert about a game already under way
+    // ?friends=1  an alert about a friend request (it also waits on the home screen)
     // Signed out, the player signs up or logs in first and then lands in it.
     // --------------------------------------------------------
     let _pendingJoinCode = null;
@@ -6161,6 +6332,11 @@
         const params = new URLSearchParams(window.location.search);
         const join = params.get('join');
         const code = join || params.get('game');
+        if (params.get('friends')) {
+            history.replaceState({}, '', window.location.pathname);
+            if (!CurlingNetwork.getActiveSession()) openFriendsFromAlert();
+            return;
+        }
         if (!code) return;
         history.replaceState({}, '', window.location.pathname); // a refresh must not repeat it
         if (/^[a-z0-9]{4}$/i.test(code)) openFromAlert(code.toUpperCase(), !!join);

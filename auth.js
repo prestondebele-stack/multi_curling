@@ -50,6 +50,36 @@ function calculateDrawElo(rating1, rating2) {
     return { new1, new2 };
 }
 
+// v140: What other players see: "Brian D." and a flag. Usernames are unique, so
+// they tell two Brian D.s apart; the full last name is never sent to anyone else.
+function cleanName(s) {
+    return String(s || '').normalize('NFC').replace(/[^\p{L}\p{M} '.-]/gu, '').replace(/\s+/g, ' ')
+        .replace(/^[^\p{L}]+/u, '').trim().substring(0, 30).trim();
+}
+
+function cleanCountry(s) {
+    return /^[A-Z]{2}$/.test(s || '') ? s : '';
+}
+
+function publicName(row) {
+    const first = cleanName(row.first_name);
+    const last = cleanName(row.last_name);
+    return !first ? row.username : last ? first + ' ' + [...last][0].toUpperCase() + '.' : first;
+}
+
+// Names seen so far, for alerts that can't wait for the database
+const knownNames = new Map(); // userId -> public name
+const nameOf = (userId, username) => knownNames.get(userId) || username;
+
+async function updateProfile(userId, firstName, lastName, country) {
+    const first = cleanName(firstName);
+    if (!first) return { error: 'Enter your first name' };
+    if (!cleanCountry(country)) return { error: 'Pick your country' };
+    await db.query('UPDATE users SET first_name = $1, last_name = $2, country = $3 WHERE id = $4',
+        [first, cleanName(lastName), country, userId]);
+    return { profile: await getProfile(userId) };
+}
+
 async function register(username, password, country, securityQuestion, securityAnswer, firstName, lastName) {
     if (!db.isAvailable()) return { error: 'Accounts not available' };
 
@@ -74,7 +104,7 @@ async function register(username, password, country, securityQuestion, securityA
     try {
         const result = await db.query(
             'INSERT INTO users (username, password_hash, country, security_question, security_answer_hash, first_name, last_name) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, username',
-            [username.toLowerCase(), hash, country || '', securityQuestion || '', answerHash, (firstName || '').trim().substring(0, 30), (lastName || '').trim().substring(0, 30)]
+            [username.toLowerCase(), hash, cleanCountry(country), securityQuestion || '', answerHash, cleanName(firstName), cleanName(lastName)]
         );
 
         const user = result.rows[0];
@@ -163,7 +193,7 @@ async function googleRegister(googleId, username, country, firstName, lastName) 
     try {
         const result = await db.query(
             'INSERT INTO users (username, password_hash, country, security_question, security_answer_hash, first_name, last_name, google_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, username',
-            [username.toLowerCase(), '', country || '', '', '', (firstName || '').trim().substring(0, 30), (lastName || '').trim().substring(0, 30), googleId]
+            [username.toLowerCase(), '', cleanCountry(country), '', '', cleanName(firstName), cleanName(lastName), googleId]
         );
         const user = result.rows[0];
         const token = uuidv4();
@@ -229,12 +259,14 @@ async function getProfile(userId) {
 
     try {
         const result = await db.query(
-            'SELECT username, country, wins, losses, draws, rating, created_at FROM users WHERE id = $1',
+            'SELECT username, first_name, last_name, country, wins, losses, draws, rating, created_at FROM users WHERE id = $1',
             [userId]
         );
         if (!result.rows[0]) return null;
         const profile = result.rows[0];
         profile.rank = getRank(profile.rating);
+        profile.name = publicName(profile);
+        knownNames.set(userId, profile.name);
         return profile;
     } catch (e) {
         console.error('Profile fetch error:', e.message);
@@ -366,11 +398,12 @@ async function searchUsers(query, excludeUserId) {
     if (!db.isAvailable()) return [];
     if (!query || query.trim().length === 0) return [];
 
-    const searchTerm = query.trim().substring(0, 30);
+    const searchTerm = query.trim().replace(/^@/, '').substring(0, 60);
+    if (!searchTerm) return [];
     try {
         const result = await db.query(
-            `SELECT id, username, rating FROM users
-             WHERE (username ILIKE '%' || $1 || '%' OR first_name ILIKE '%' || $1 || '%' OR last_name ILIKE '%' || $1 || '%')
+            `SELECT id, username, first_name, last_name, country, rating FROM users
+             WHERE (username ILIKE '%' || $1 || '%' OR (first_name || ' ' || last_name) ILIKE '%' || $1 || '%')
              AND id != $2
              ORDER BY username
              LIMIT 10`,
@@ -379,6 +412,8 @@ async function searchUsers(query, excludeUserId) {
         return result.rows.map(row => ({
             id: row.id,
             username: row.username,
+            name: publicName(row),
+            country: row.country,
             rank: getRank(row.rating),
         }));
     } catch (e) {
@@ -391,7 +426,7 @@ async function getLeaderboard(userId) {
     if (!db.isAvailable()) return [];
     try {
         const result = await db.query(
-            `SELECT u.id, u.username, u.country, u.wins, u.losses, u.draws, u.rating,
+            `SELECT u.id, u.username, u.first_name, u.last_name, u.country, u.wins, u.losses, u.draws, u.rating,
                     f.status AS friend_status
              FROM users u
              LEFT JOIN friendships f
@@ -404,6 +439,7 @@ async function getLeaderboard(userId) {
         return result.rows.map(row => ({
             id: row.id,
             username: row.username,
+            name: publicName(row),
             country: row.country,
             wins: row.wins,
             losses: row.losses,
@@ -419,6 +455,17 @@ async function getLeaderboard(userId) {
     }
 }
 
+// The player in a seat, from a row with red_username, red_first, ... columns
+function seatPerson(row, seat) {
+    const username = row[seat + '_username'];
+    if (!username) return { username: null, name: null, country: '' };
+    return {
+        username,
+        name: publicName({ username, first_name: row[seat + '_first'], last_name: row[seat + '_last'] }),
+        country: row[seat + '_country'] || '',
+    };
+}
+
 async function getGameHistory(userId, limit = 20) {
     if (!db.isAvailable()) return [];
     try {
@@ -426,6 +473,8 @@ async function getGameHistory(userId, limit = 20) {
             `SELECT g.id, g.red_user_id, g.yellow_user_id, g.red_score, g.yellow_score,
                     g.winner_id, g.end_count, g.played_at,
                     ru.username AS red_username, yu.username AS yellow_username,
+                    ru.first_name AS red_first, ru.last_name AS red_last, ru.country AS red_country,
+                    yu.first_name AS yellow_first, yu.last_name AS yellow_last, yu.country AS yellow_country,
                     ru.rating AS red_rating, yu.rating AS yellow_rating
              FROM game_history g
              JOIN users ru ON ru.id = g.red_user_id
@@ -439,13 +488,15 @@ async function getGameHistory(userId, limit = 20) {
             const wasRed = row.red_user_id === userId;
             const myScore = wasRed ? row.red_score : row.yellow_score;
             const oppScore = wasRed ? row.yellow_score : row.red_score;
-            const oppUsername = wasRed ? row.yellow_username : row.red_username;
+            const opp = seatPerson(row, wasRed ? 'yellow' : 'red');
             const oppRating = wasRed ? row.yellow_rating : row.red_rating;
             let outcome = 'draw';
             if (row.winner_id === userId) outcome = 'win';
             else if (row.winner_id !== null) outcome = 'loss';
             return {
-                oppUsername,
+                oppUsername: opp.username,
+                oppName: opp.name,
+                oppCountry: opp.country,
                 oppRank: getRank(oppRating),
                 myScore,
                 oppScore,
@@ -490,7 +541,7 @@ async function getBestShots(userId) {
         const result = await db.query(
             `SELECT s.id, s.throw_params, s.pre_throw_stones, s.final_stones, s.thrower_team,
                     s.vote_count, s.submitted_at, s.user_id,
-                    u.username, u.rating,
+                    u.username, u.first_name, u.last_name, u.country, u.rating,
                     v.id IS NOT NULL AS has_voted
              FROM shot_submissions s
              JOIN users u ON u.id = s.user_id
@@ -503,6 +554,8 @@ async function getBestShots(userId) {
         return result.rows.map(row => ({
             id: row.id,
             username: row.username,
+            name: publicName(row),
+            country: row.country,
             rank: getRank(row.rating),
             throwParams: row.throw_params,
             preThrowStones: row.pre_throw_stones,
@@ -645,8 +698,12 @@ async function getMyGames(userId) {
         const result = await db.query(`
             SELECT g.*,
                 ru.username AS red_username, ru.rating AS red_rating,
-                yu.username AS yellow_username, yu.rating AS yellow_rating
+                yu.username AS yellow_username, yu.rating AS yellow_rating,
+                ru.first_name AS red_first, ru.last_name AS red_last, ru.country AS red_country,
+                yu.first_name AS yellow_first, yu.last_name AS yellow_last, yu.country AS yellow_country,
+                iu.username AS guest_username, iu.first_name AS guest_first, iu.last_name AS guest_last, iu.country AS guest_country
             FROM async_games g
+            LEFT JOIN users iu ON iu.id = g.invited_user_id
             LEFT JOIN users ru ON ru.id = g.red_user_id
             LEFT JOIN users yu ON yu.id = g.yellow_user_id
             WHERE ((g.red_user_id = $1 OR g.yellow_user_id = $1)
@@ -668,18 +725,23 @@ async function getMyGames(userId) {
                 && (row.yellow_user_id === null || row.yellow_user_id !== userId);
             const isRed = row.red_user_id === userId;
             const myTeam = isPendingInvite ? null : (isRed ? 'red' : 'yellow');
-            const oppUsername = isPendingInvite ? row.red_username : (isRed ? row.yellow_username : row.red_username);
+            const opp = seatPerson(row, !isPendingInvite && isRed ? 'yellow' : 'red');
+            const guest = seatPerson(row, 'guest');
             const oppRating = isPendingInvite ? row.red_rating : (isRed ? row.yellow_rating : row.red_rating);
             const isMyTurn = !isPendingInvite && row.current_team === myTeam && row.phase === 'playing';
             return {
                 gameCode: row.game_code,
                 myTeam,
-                opponentName: oppUsername || null,
+                opponentName: opp.name,
+                opponentUsername: opp.username,
+                opponentCountry: opp.country,
                 opponentRank: oppRating ? getRank(oppRating) : null,
                 isMyTurn,
                 isWaiting: row.phase === 'waiting' && !isPendingInvite,
                 isPendingInvite, // v127b
-                invitedUsername: row.invited_username || null,
+                invitedUsername: guest.username,
+                invitedName: guest.name,
+                invitedCountry: guest.country,
                 opponentUserId: isPendingInvite ? row.red_user_id : (isRed ? row.yellow_user_id : row.red_user_id), // v128
                 redScore: row.red_score,
                 yellowScore: row.yellow_score,
@@ -810,4 +872,4 @@ async function cancelGame(gameCode, userId) {
     }
 }
 
-module.exports = { register, login, googleLogin, googleRegister, getSession, storeSession, removeSession, gameCodeExists, createLiveGame, getProfile, recordGameResult, getRank, getSecurityQuestion, resetPassword, searchUsers, getLeaderboard, getGameHistory, submitShot, getBestShots, voteShot, persistGameState, loadGameState, getMyGames, saveMessage, getMessages, markMessagesRead, createAsyncGame, joinAsyncGame, forfeitGame, cancelGame };
+module.exports = { publicName, nameOf, updateProfile, register, login, googleLogin, googleRegister, getSession, storeSession, removeSession, gameCodeExists, createLiveGame, getProfile, recordGameResult, getRank, getSecurityQuestion, resetPassword, searchUsers, getLeaderboard, getGameHistory, submitShot, getBestShots, voteShot, persistGameState, loadGameState, getMyGames, saveMessage, getMessages, markMessagesRead, createAsyncGame, joinAsyncGame, forfeitGame, cancelGame };

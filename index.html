@@ -37,12 +37,13 @@
             <div id="welcome-content">
                 <h1 id="welcome-title">Online Curling</h1>
                 <div id="user-info-bar" style="display:none;">
-                    <span id="logged-in-as"></span>
+                    <button id="logged-in-as" type="button" title="Change your name or flag"></button>
                     <span id="user-rank-badge" class="rank-badge" style="display:none;"></span>
                     <span id="user-rating" hidden></span>
                     <span id="user-record"></span>
                 </div>
                 <p id="welcome-subtitle">New to curling? Start with the computer.</p>
+                <button id="add-name-btn" class="lobby-btn" type="button" style="display:none;">👋 Add your name and flag</button>
                 <div id="home-now" class="home-games" aria-live="polite"></div>
                 <div id="welcome-buttons">
                     <button id="home-play-friend" class="welcome-btn welcome-btn-primary">
@@ -257,38 +258,18 @@
                         <a href="#" id="recovery-back-link">Back to Login</a>
                     </div>
                     <div id="auth-register-form" style="display:none;">
+                        <div class="name-row">
+                            <input type="text" id="reg-first-name" placeholder="First name" maxlength="30" autocomplete="given-name" aria-label="First name">
+                            <input type="text" id="reg-last-name" placeholder="Last name" maxlength="30" autocomplete="family-name" aria-label="Last name">
+                        </div>
+                        <select id="reg-country" aria-label="Country"><option value="">Country</option></select>
+                        <p class="name-hint">Players see your first name, last initial and flag.</p>
                         <input type="text" id="reg-username" placeholder="Username" maxlength="20" autocomplete="username" autocapitalize="none">
                         <input type="password" id="reg-password" placeholder="Password (4+ characters)" maxlength="32" autocomplete="new-password">
                         <button id="auth-register-btn" class="lobby-btn">Sign up and play</button>
                         <details id="reg-more">
-                            <summary>Add password recovery or your name (optional)</summary>
+                            <summary>Add password recovery (optional)</summary>
                             <p>If you forget your password, a recovery question is the only way to reset it.</p>
-                        <select id="reg-country">
-                            <option value="">Country (optional)</option>
-                            <option value="US">United States</option>
-                            <option value="CA">Canada</option>
-                            <option value="GB">United Kingdom</option>
-                            <option value="SE">Sweden</option>
-                            <option value="NO">Norway</option>
-                            <option value="CH">Switzerland</option>
-                            <option value="JP">Japan</option>
-                            <option value="KR">South Korea</option>
-                            <option value="CN">China</option>
-                            <option value="DE">Germany</option>
-                            <option value="IT">Italy</option>
-                            <option value="DK">Denmark</option>
-                            <option value="FI">Finland</option>
-                            <option value="RU">Russia</option>
-                            <option value="AU">Australia</option>
-                            <option value="NZ">New Zealand</option>
-                            <option value="BR">Brazil</option>
-                            <option value="MX">Mexico</option>
-                            <option value="FR">France</option>
-                            <option value="ES">Spain</option>
-                            <option value="NL">Netherlands</option>
-                            <option value="CZ">Czech Republic</option>
-                            <option value="SC">Scotland</option>
-                        </select>
                         <!-- recovery -->
                         <select id="reg-security-question">
                             <option value="">Security Question (for recovery)</option>
@@ -299,41 +280,16 @@
                             <option value="What was your childhood nickname?">What was your childhood nickname?</option>
                         </select>
                         <input type="text" id="reg-security-answer" placeholder="Security Answer" maxlength="50" autocomplete="off">
-                            <div id="reg-name-row">
-                                <input type="text" id="reg-first-name" placeholder="First Name" maxlength="30" autocomplete="given-name">
-                                <input type="text" id="reg-last-name" placeholder="Last Name" maxlength="30" autocomplete="family-name">
-                            </div>
                         </details>
                     </div>
                     <div id="google-username-form" style="display:none;">
                         <p class="google-welcome-text">Welcome! Choose a username:</p>
                         <input type="text" id="google-username" placeholder="Choose a username" maxlength="20" autocomplete="off">
-                        <select id="google-country">
-                            <option value="">Country (optional)</option>
-                            <option value="US">United States</option>
-                            <option value="CA">Canada</option>
-                            <option value="GB">United Kingdom</option>
-                            <option value="SE">Sweden</option>
-                            <option value="NO">Norway</option>
-                            <option value="CH">Switzerland</option>
-                            <option value="JP">Japan</option>
-                            <option value="KR">South Korea</option>
-                            <option value="CN">China</option>
-                            <option value="DE">Germany</option>
-                            <option value="IT">Italy</option>
-                            <option value="DK">Denmark</option>
-                            <option value="FI">Finland</option>
-                            <option value="RU">Russia</option>
-                            <option value="AU">Australia</option>
-                            <option value="NZ">New Zealand</option>
-                            <option value="BR">Brazil</option>
-                            <option value="MX">Mexico</option>
-                            <option value="FR">France</option>
-                            <option value="ES">Spain</option>
-                            <option value="NL">Netherlands</option>
-                            <option value="CZ">Czech Republic</option>
-                            <option value="SC">Scotland</option>
-                        </select>
+                        <div class="name-row">
+                            <input type="text" id="google-first-name" placeholder="First name" maxlength="30" autocomplete="given-name" aria-label="First name">
+                            <input type="text" id="google-last-name" placeholder="Last name" maxlength="30" autocomplete="family-name" aria-label="Last name">
+                        </div>
+                        <select id="google-country" aria-label="Country"><option value="">Country</option></select>
                         <button id="google-username-submit" class="lobby-btn">Continue</button>
                     </div>
                     <p id="auth-error" class="lobby-error" style="display:none;"></p>
@@ -398,6 +354,18 @@
                     <p id="best-shots-week-label" style="color:#888;font-size:12px;margin:0 0 8px;"></p>
                     <div id="best-shots-list"></div>
                     <button id="lobby-best-shots-back" class="lobby-btn secondary">Back</button>
+                </div>
+                <div id="name-panel" style="display:none;">
+                    <h3>Your name and flag</h3>
+                    <p class="name-hint">Players see your first name, last initial and flag.</p>
+                    <div class="name-row">
+                        <input type="text" id="name-first" placeholder="First name" maxlength="30" autocomplete="given-name" aria-label="First name">
+                        <input type="text" id="name-last" placeholder="Last name" maxlength="30" autocomplete="family-name" aria-label="Last name">
+                    </div>
+                    <select id="name-country" aria-label="Country"><option value="">Country</option></select>
+                    <p id="name-error" class="lobby-error" style="display:none;"></p>
+                    <button id="name-save-btn" class="lobby-btn">Save</button>
+                    <button id="name-back" class="lobby-btn secondary">Back</button>
                 </div>
                 <div id="play-friend-panel" style="display:none;">
                     <h3>Play a friend</h3>

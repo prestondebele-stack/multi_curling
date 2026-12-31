@@ -667,6 +667,17 @@ input[type="range"]::-moz-range-thumb {
     border-color: #5c9ae6;
 }
 
+/* Online: a handle must be picked for every throw */
+#spin-buttons.pick .spin-btn {
+    color: #fff;
+    border-color: #ffb300;
+    animation: pick-handle 1.2s ease-in-out infinite;
+}
+
+@keyframes pick-handle {
+    50% { box-shadow: 0 0 0 3px rgba(255, 179, 0, 0.4); }
+}
+
 .action-row {
     display: flex;
     gap: 8px;
@@ -1312,17 +1323,6 @@ input[type="range"]::-moz-range-thumb {
     font-size: 13px;
     text-align: center;
     padding: 8px;
-}
-
-#reg-name-row {
-    display: flex;
-    gap: 8px;
-    width: 100%;
-}
-
-#reg-name-row input {
-    flex: 1;
-    min-width: 0;
 }
 
 .lobby-success {
@@ -3264,3 +3264,28 @@ body.online-game #sweep-control { display: none; }
     .welcome-btn-icon { grid-row: span 2; align-self: center; }
     .welcome-btn-desc { margin-left: 0; }
 }
+
+/* v140: names, flags and friend requests */
+.who small { display: block; margin: 0; font-size: 11px; font-weight: 400; color: #9aa5c0; overflow: hidden; text-overflow: ellipsis; }
+.home-game-text .who small { font-size: 12px; }
+.friend-item .friend-name { flex: 1; max-width: none; min-width: 0; text-align: left; }
+.request-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+.friend-request-item > small { font-size: 11px; color: #b8c0d4; }
+.friend-request-item button { min-height: 40px; }
+.presence-dot + .who { display: inline-block; vertical-align: top; }
+.lb-name, .history-opp, .bs-name, .search-result-name { text-align: left; }
+#logged-in-as { padding: 6px; background: none; border: none; cursor: pointer; font-family: inherit; }
+#add-name-btn { width: 100%; margin-bottom: 14px; }
+.name-hint { margin: 0; font-size: 12px; color: #b8c0d4; }
+.name-row { display: flex; gap: 8px; width: 250px; }
+#auth-panel .name-row input[type="text"], .name-row input { flex: 1; width: 0; min-width: 0; }
+#name-panel { flex-direction: column; align-items: center; gap: 12px; }
+#name-panel input, #name-panel select {
+    padding: 10px 14px; font-size: 16px; color: #fff; background: rgba(42, 74, 122, 0.3);
+    border: 1px solid #5c9ae6; border-radius: 6px; box-sizing: border-box;
+}
+#name-panel select { width: 250px; }
+#name-panel option { background: #1a1a2e; color: #fff; }
+#auth-register-form input[type="text"], #auth-register-form input[type="password"], #auth-register-form select,
+#google-username-form input[type="text"], #google-username-form select { width: 250px; box-sizing: border-box; }
+.lobby-toast { max-width: min(420px, 90vw); box-sizing: border-box; }
