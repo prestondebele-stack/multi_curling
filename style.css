@@ -667,6 +667,17 @@ input[type="range"]::-moz-range-thumb {
     border-color: #5c9ae6;
 }
 
+/* Online: a handle must be picked for every throw */
+#spin-buttons.pick .spin-btn {
+    color: #fff;
+    border-color: #ffb300;
+    animation: pick-handle 1.2s ease-in-out infinite;
+}
+
+@keyframes pick-handle {
+    50% { box-shadow: 0 0 0 3px rgba(255, 179, 0, 0.4); }
+}
+
 .action-row {
     display: flex;
     gap: 8px;

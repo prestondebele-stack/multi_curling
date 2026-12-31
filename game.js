@@ -529,6 +529,36 @@
         document.getElementById('controls-panel').classList.remove('bot-disabled');
     }
 
+    // v140: Online, every throw starts fresh: no handle picked, weight at the
+    // far left, so nothing carries over from the last shot (or from watching the
+    // opponent's). Once per turn, so a reconnect keeps what was already chosen.
+    let _freshThrowKey = '';
+
+    function handlePicked() {
+        return !!document.querySelector('.spin-btn.active');
+    }
+
+    function setThrowControls({ weight, handle }) {
+        const set = (id, value) => {
+            const slider = document.getElementById(id);
+            slider.value = value;
+            slider.dispatchEvent(new Event('input')); // updates its label
+        };
+        set('aim-slider', 0);
+        set('weight-slider', weight);
+        set('spin-amount-slider', 2.5);
+        document.getElementById('spin-cw').classList.toggle('active', handle === 'in');
+        document.getElementById('spin-ccw').classList.remove('active');
+        document.getElementById('spin-value').textContent = handle === 'in' ? 'In-turn' : 'Pick In or Out';
+    }
+
+    function freshThrowControls() {
+        const key = [gameState.roomCode, gameState.currentEnd, gameState.redThrown, gameState.yellowThrown].join(':');
+        if (key === _freshThrowKey) return;
+        _freshThrowKey = key;
+        setThrowControls({ weight: 0, handle: null });
+    }
+
     // Set up throw controls based on whose turn it is.
     // v130: Online — THROW is enabled only when it's really our turn, nothing is
     // in flight, and the socket is up. No more "verify" gate that could stick.
@@ -540,9 +570,12 @@
             if (canThrow) {
                 const connected = CurlingNetwork.isConnected();
                 enableControlsForHuman();
+                freshThrowControls();
+                const picked = handlePicked();
+                document.getElementById('spin-buttons').classList.toggle('pick', !picked);
                 throwBtn.style.display = '';
-                throwBtn.disabled = !connected;
-                throwBtn.textContent = connected ? 'THROW' : 'RECONNECTING...';
+                throwBtn.disabled = !connected || !picked;
+                throwBtn.textContent = !connected ? 'RECONNECTING...' : picked ? 'THROW' : 'PICK IN OR OUT';
                 throwBtn.classList.toggle('connecting', !connected);
                 const key = gameState._lastEpoch + ':' + gameState._lastSeq;
                 if (gameState._turnNotifiedKey !== key) {
@@ -552,6 +585,7 @@
                 refreshShotTools();
             } else {
                 disableControlsForBot();
+                document.getElementById('spin-buttons').classList.remove('pick');
                 throwBtn.disabled = true;
                 throwBtn.textContent = 'THROW';
                 throwBtn.classList.remove('connecting');
@@ -1377,6 +1411,7 @@
     // The player's throw: through the line bar when it's in play
     function throwStone() {
         if (isBotTurn()) return deliverStone();
+        if (gameState.onlineMode && !handlePicked()) return; // Enter key too
         const weight = parseFloat(document.getElementById('weight-slider').value);
         if (!LineBar.start(weight, (miss) => deliverStone(miss))) deliverStone();
     }
@@ -1807,6 +1842,17 @@
     // --------------------------------------------------------
     function updateUI() {
         refreshShotTools();
+        if (!gameState.onlineMode) {
+            // Back from an online game: local play always has a handle picked
+            _freshThrowKey = '';
+            if (!handlePicked()) {
+                document.getElementById('spin-buttons').classList.remove('pick');
+                const throwBtn = document.getElementById('throw-btn');
+                throwBtn.textContent = 'THROW';
+                throwBtn.classList.remove('connecting');
+                setThrowControls({ weight: 32, handle: 'in' });
+            }
+        }
         const teamLabel = document.getElementById('current-team-label');
         const stonesLabel = document.getElementById('stones-remaining');
 
@@ -3630,12 +3676,14 @@
         document.getElementById('spin-cw').classList.add('active');
         document.getElementById('spin-ccw').classList.remove('active');
         document.getElementById('spin-value').textContent = 'In-turn';
+        if (gameState.onlineMode) setupTurnControls();
     });
 
     document.getElementById('spin-ccw').addEventListener('click', () => {
         document.getElementById('spin-ccw').classList.add('active');
         document.getElementById('spin-cw').classList.remove('active');
         document.getElementById('spin-value').textContent = 'Out-turn';
+        if (gameState.onlineMode) setupTurnControls();
     });
 
     // Sweep buttons
@@ -4879,6 +4927,7 @@
     });
 
     function animateOpponentSliders(aim, weight, spinDir, spinAmount, callback) {
+        _freshThrowKey = ''; // these are the opponent's settings, never ours
         if (spinDir >= 0) {
             document.getElementById('spin-cw').classList.add('active');
             document.getElementById('spin-ccw').classList.remove('active');
@@ -4900,6 +4949,9 @@
         const startSpin = parseFloat(spinAmountSlider.value);
 
         function tick(now) {
+            // Frames pause while the app is in the background: don't finish
+            // the opponent's animation on top of our own turn
+            if (!gameState._opponentThrowPending) return;
             const t = Math.min(1, (now - startTime) / duration);
             const ease = t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
 
