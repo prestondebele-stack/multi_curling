@@ -1,5 +1,5 @@
 // Service Worker for Online Curling PWA
-const CACHE_NAME = 'curling-v145';
+const CACHE_NAME = 'curling-v146';
 const ASSETS = [
     './',
     './index.html',

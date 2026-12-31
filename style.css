@@ -3318,7 +3318,7 @@ body.online-game #sweep-control { display: none; }
 #lesson-card.good { border-left-color: #66bb6a; }
 #lesson-card.try { border-left-color: #ffb300; }
 #lesson-text { margin: 0; font-size: 15px; line-height: 1.4; }
-#lesson-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+#lesson-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 #lesson-buttons button {
     min-height: 40px;
     padding: 0 16px;
@@ -3336,8 +3336,12 @@ body.lesson #split-watch,
 body.lesson #difficulty-selector,
 body.lesson #ends-selector-local,
 body.lesson #local-new-game,
+body.watching #difficulty-selector,
+body.watching #ends-selector-local,
+body.watching #local-new-game,
 body.lesson #split-setting,
 body.lesson #line-bar-setting { display: none !important; }
+body.watching #controls-panel,
 body.lesson-lock-aim #aim-control,
 body.lesson-lock-spin #controls-panel .two-col,
 body.lesson-lock-weight #weight-control { opacity: 0.45; pointer-events: none; }

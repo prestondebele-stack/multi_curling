@@ -793,6 +793,7 @@
     // Leave the game on screen. Works at any time: our turn, theirs, mid-throw,
     // even with the connection down (nothing waits for a server reply).
     function exitGame() {
+        if (gameState._bestShot) { closeBestShot(); return; }
         if (!gameState.onlineMode) { showWelcome(); return; }
         if (gameState.persisted) {
             CurlingNetwork.sendLeaveCurrentGame();
@@ -1060,7 +1061,7 @@
 
         // Finish any stone still moving, save, and let go of the board
         function park() {
-            if (gameState.lesson) resetGame();
+            if (gameState.lesson || gameState._bestShot) resetGame();
             if (!mode || gameState.onlineMode) return;
             if (gameState.isReplaying && gameState._replayRestore) gameState._replayRestore();
             settleLocalThrow();
@@ -1109,7 +1110,7 @@
             return s ? `Continue \u00B7 End ${s.currentEnd} \u00B7 ${s.redScore}\u2013${s.yellowScore}` : fallback;
         }
 
-        const onScreen = () => (!!mode || !!gameState.lesson) && !gameState.onlineMode && !homeOpen &&
+        const onScreen = () => (!!mode || !!gameState.lesson || !!gameState._bestShot) && !gameState.onlineMode && !homeOpen &&
             document.getElementById('lobby-screen').style.display === 'none';
 
         return { open, park, save, clear, restart, confirmRestart, describe, onScreen };
@@ -2894,86 +2895,105 @@
     }
 
     // v120: Play a Best Shot submission from the lobby panel
+    // --------------------------------------------------------
+    // WATCHING A BEST SHOT
+    // On a board of its own: a game against the computer is saved first and
+    // waits. When the rocks stop they stay put, and a card asks what's next.
+    // --------------------------------------------------------
     function playBestShot(shot) {
-        if (gameState.isReplaying) return;
-
-        // Hide lobby, show game canvas
+        LocalGame.park();
+        gameState.botMode = false;
+        resetGame();
+        document.getElementById('tutorial-overlay').style.display = 'none';
+        document.querySelectorAll('.tutorial-highlight').forEach(el => el.classList.remove('tutorial-highlight'));
         document.getElementById('lobby-screen').style.display = 'none';
-        document.getElementById('game-container').style.display = 'block';
+        document.body.classList.add('watching');
 
-        // Save current state to restore after replay
-        const realStones = gameState.stones;
-        const realPhase = gameState.phase;
-        const realDeliveredStone = gameState.deliveredStone;
-        const realSimSpeed = gameState.simSpeed;
-        const realCurrentTeam = gameState.currentTeam;
+        gameState._bestShot = shot;
+        const still = (stones) => (stones || []).map(s => ({ ...s, vx: 0, vy: 0, omega: 0, angle: s.angle || 0, moving: false, active: s.active !== false }));
+        gameState.stones = still(shot.preThrowStones);
 
-        // Set up board from the shot's pre-throw positions
-        gameState.stones = (shot.preThrowStones || []).map(s => ({
-            ...s, vx: 0, vy: 0, omega: 0, angle: 0, moving: false, active: true,
-        }));
-
-        // Create the thrown stone from throwParams
         const params = shot.throwParams;
-        const stoneSpeed = CurlingPhysics.weightToSpeed(params.weight);
+        const speed = CurlingPhysics.weightToSpeed(params.weight);
         const aimRad = params.aim * Math.PI / 180;
-        const startX = 0;
         const startY = P.hack + 1.0;
-        const vx = stoneSpeed * Math.sin(aimRad);
-        const vy = stoneSpeed * Math.cos(aimRad);
-        const omega = CurlingPhysics.rotationsToAngularVelocity(params.spinAmount, stoneSpeed) * params.spinDir;
-
         const team = shot.throwerTeam || 'red';
-        const stone = createStone(team, startX, startY, vx, vy, omega);
+        const stone = createStone(team, 0, startY, speed * Math.sin(aimRad), speed * Math.cos(aimRad),
+            CurlingPhysics.rotationsToAngularVelocity(params.spinAmount, speed) * params.spinDir);
         stone.moving = true;
         gameState.stones.push(stone);
         gameState.deliveredStone = stone;
-        stoneTrail = [{ x: startX, y: startY }];
+        stoneTrail = [{ x: 0, y: startY }];
 
         gameState.isReplaying = true;
         gameState.phase = 'delivering';
-        gameState.simSpeed = CurlingPhysics.PLAY_SPEED;
         gameState.currentTeam = team;
         VIEW.followStone = true;
-
         SplitWatch.start(params.weight);
 
-        // Apply sweep if available
-        gameState._simStepCount = 0;
-        if (params.sweepLevel && params.sweepLevel !== 'none' && !(params.sweepTimeline && params.sweepTimeline.length)) {
-            gameState.isSweeping = true;
-            gameState.sweepLevel = params.sweepLevel;
-            gameState._replaySweepTimeline = null;
-        } else {
-            gameState.isSweeping = false;
-            gameState._replaySweepTimeline = params.sweepTimeline && params.sweepTimeline.length ? params.sweepTimeline : null;
-        }
+        const timeline = params.sweepTimeline && params.sweepTimeline.length ? params.sweepTimeline : null;
+        gameState._replaySweepTimeline = timeline;
+        gameState.isSweeping = !timeline && !!params.sweepLevel && params.sweepLevel !== 'none';
+        if (gameState.isSweeping) gameState.sweepLevel = params.sweepLevel;
 
-        refreshShotTools();
-
-        // When replay finishes, restore state and return to Best Shots panel
+        // Also called early, by Skip or on coming back from another app
+        const gs = gameState;
         gameState._replayRestore = () => {
-            gameState.stones = realStones;
-            gameState.phase = realPhase;
-            gameState.deliveredStone = realDeliveredStone;
-            gameState.currentTeam = realCurrentTeam;
-            gameState.isReplaying = false;
-            gameState.simSpeed = realSimSpeed;
-            gameState._replayRestore = null;
-            gameState._replaySweepTimeline = null;
-            gameState.isSweeping = false;
+            if (gameState !== gs || !gs.isReplaying) return;
+            if (gs.stones.some(s => s.moving) && shot.finalStones) {
+                gs.stones = still(shot.finalStones);
+                gs.deliveredStone = null;
+            }
+            gs.isReplaying = false;
+            gs._replayRestore = null;
+            gs._replaySweepTimeline = null;
+            gs.isSweeping = false;
+            gs.phase = 'watched'; // nobody's turn: the board just stays as it is
             VIEW.followStone = false;
-            document.getElementById('sweep-toggle-btn').classList.remove('sweeping');
-            document.getElementById('sweep-toggle-btn').textContent = 'SWEEP';
-            updateUI();
-
             SplitWatch.hide();
-
-            // Return to lobby Best Shots panel
-            document.getElementById('game-container').style.display = 'none';
-            document.getElementById('lobby-screen').style.display = 'flex';
-            showLobbyPanel('lobby-best-shots-panel');
+            showBestShotLabels(shot);
+            refreshShotTools();
+            askAfterBestShot(shot);
         };
+        showBestShotLabels(shot);
+        refreshShotTools();
+    }
+
+    function showBestShotLabels(shot) {
+        const label = document.getElementById('current-team-label');
+        label.textContent = 'Best shot';
+        label.style.color = '#fff';
+        document.getElementById('stones-remaining').textContent = 'by ' + (shot.name || shot.username);
+        document.getElementById('throw-btn').style.display = 'none';
+        document.getElementById('sweep-toggle-btn').style.display = 'none';
+        document.getElementById('spin-buttons').classList.remove('pick');
+    }
+
+    function askAfterBestShot(shot) {
+        const votes = shot.voteCount + (shot.voteCount === 1 ? ' vote' : ' votes');
+        const text = shot.isSelf ? `Your shot has ${votes} so far.`
+            : shot.hasVoted ? `You voted for this shot. It has ${votes}.`
+            : `What did you think? This shot has ${votes}.`;
+        const buttons = [['All shots', closeBestShot], ['Watch again', () => playBestShot(shot)]];
+        if (!shot.isSelf && !shot.hasVoted) {
+            buttons.push(['\u2B50 Vote', () => { voteForShot(shot); askAfterBestShot(shot); }]);
+        }
+        showLessonCard('good', text, buttons);
+    }
+
+    function closeBestShot() {
+        resetGame();
+        renderBestShots(bestShots);
+        showLobbyPanel('lobby-best-shots-panel');
+        CurlingNetwork.sendGetBestShots(); // new votes may have come in
+    }
+
+    // Shown as counted right away; the server's answer corrects it if need be
+    function voteForShot(shot) {
+        if (shot.isSelf || shot.hasVoted) return;
+        shot.hasVoted = true;
+        shot.voteCount++;
+        CurlingNetwork.sendVoteShot(shot.id);
     }
 
     // v101: Welcome Back popup — replaces the complex multi-branch visibility handler.
@@ -4305,7 +4325,10 @@
     }
 
     // v120: Render Best Shot of the Week list
+    let bestShots = [];
+
     function renderBestShots(shots) {
+        bestShots = shots || [];
         const container = document.getElementById('best-shots-list');
         const weekLabel = document.getElementById('best-shots-week-label');
 
@@ -4325,17 +4348,14 @@
             return;
         }
 
-        const myUsername = localStorage.getItem('curling_username');
-
         container.innerHTML = shots.map((shot, i) => {
             const rank = i + 1;
             const rankClass = rank <= 3 ? ' bs-rank-' + rank : '';
             const badgeColor = shot.rank ? shot.rank.color : '#888';
             const badgeText = (badgeColor === '#ffd54f' || badgeColor === '#e0e0e0') ? '#333' : '#fff';
             const badgeName = shot.rank ? shot.rank.name : '';
-            const isOwn = shot.username === myUsername;
-            const votedClass = shot.hasVoted ? ' voted' : '';
-            const voteDisabled = (isOwn || shot.hasVoted) ? ' disabled' : '';
+            const votedClass = shot.hasVoted || shot.isSelf ? ' voted' : '';
+            const voteDisabled = (shot.isSelf || shot.hasVoted) ? ' disabled' : '';
 
             return `<div class="best-shot-row">
                 <span class="bs-rank${rankClass}">#${rank}</span>
@@ -4344,7 +4364,7 @@
                 </span>
                 <span class="bs-votes">${shot.voteCount}\u2B50</span>
                 <button class="bs-play-btn" data-shot-index="${i}">\u25B6 Play</button>
-                <button class="bs-vote-btn${votedClass}" data-shot-id="${shot.id}"${voteDisabled}>${shot.hasVoted ? 'Voted' : 'Vote'}</button>
+                <button class="bs-vote-btn${votedClass}" data-shot-id="${shot.id}"${voteDisabled}>${shot.isSelf ? 'Yours' : shot.hasVoted ? 'Voted' : 'Vote'}</button>
             </div>`;
         }).join('');
 
@@ -4360,16 +4380,8 @@
         container.querySelectorAll('.bs-vote-btn').forEach(btn => {
             if (btn.disabled) return;
             btn.addEventListener('click', () => {
-                const shotId = parseInt(btn.dataset.shotId);
-                CurlingNetwork.sendVoteShot(shotId);
-                btn.textContent = 'Voted';
-                btn.classList.add('voted');
-                btn.disabled = true;
-                // Optimistically increment the vote count display
-                const row = btn.closest('.best-shot-row');
-                const votesEl = row.querySelector('.bs-votes');
-                const currentCount = parseInt(votesEl.textContent) || 0;
-                votesEl.textContent = (currentCount + 1) + '\u2B50';
+                voteForShot(shots.find(s => s.id === parseInt(btn.dataset.shotId)));
+                renderBestShots(shots);
             });
         });
     }
@@ -5482,8 +5494,10 @@
             showLobbyToast(success ? 'Nominated for Shot of the Week \u2B50' : (error || 'Could not nominate that shot'));
         });
 
-        CurlingNetwork.onVoteShotResult(({ success, shotId, newVoteCount }) => {
-            // Server confirmed vote — UI already updated optimistically
+        CurlingNetwork.onVoteShotResult(({ success, error }) => {
+            if (success) return; // already shown
+            showLobbyToast(error || 'Your vote was not counted. Please try again.');
+            CurlingNetwork.sendGetBestShots();
         });
 
         // ---- ASYNC MULTIPLAYER (v123) ----
@@ -6406,7 +6420,7 @@
     }
 
     function hideLesson() {
-        document.body.classList.remove('lesson', 'lesson-lock-aim', 'lesson-lock-spin', 'lesson-lock-weight');
+        document.body.classList.remove('watching', 'lesson', 'lesson-lock-aim', 'lesson-lock-spin', 'lesson-lock-weight');
         document.getElementById('lesson-card').className = '';
     }
 
