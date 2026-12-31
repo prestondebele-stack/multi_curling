@@ -530,7 +530,7 @@
             const steps = PushSetup.isIOS() ? [
                 'Tap the Share button (a square with an arrow pointing up). It may be behind the \u22EF button.',
                 'Scroll down and tap Add to Home Screen.',
-                'Tap Add. The curling rock is now on your phone.',
+                'Tap Add. Online Curling is now on your phone.',
             ] : [
                 'Open your browser\u2019s menu (\u22EE or \u2261).',
                 'Choose Install app or Add to Home screen.',
