@@ -1486,6 +1486,9 @@
         }
 
         // Local/bot mode — run physics on client (unchanged)
+        if (gameState.currentEnd === 1 && gameState.redThrown + gameState.yellowThrown === 0) {
+            countEvent(gameState.botMode ? 'computer_start' : 'pass_start');
+        }
         // Reset sweep tracking for local throw
         gameState._throwSweepLevel = 'none';
         gameState._sweepTimeline = [];
@@ -1555,6 +1558,7 @@
             } else {
                 gameState.phase = 'gameover';
                 LocalGame.clear();
+                countEvent(gameState.botMode ? 'computer_done' : 'pass_done');
                 showGameOver();
                 return;
             }
@@ -2063,111 +2067,6 @@
         ctx.fillRect(x, y, w, h);
         ctx.restore();
     }
-
-    // --------------------------------------------------------
-    // ICE LOGO (Olympic Rings)
-    // Drawn between the far hog line and the house
-    // --------------------------------------------------------
-    function drawIceLogos() {
-        ctx.save();
-        ctx.globalAlpha = 0.45; // painted-on-ice look
-
-        // Place the rings centered between the far hog line and the front of the house
-        const logoTopY = P.farHogLine + 0.3;
-        const logoBottomY = P.farTeeLine - HOUSE.twelveFoot - 0.3;
-        const logoMidY = (logoTopY + logoBottomY) / 2;
-        const logoHeight = logoBottomY - logoTopY;
-
-        // Ring dimensions — constrain to fit within the ice sheet width
-        const sheetWidthPx = toCanvasLen(CurlingPhysics.SHEET.width * 0.80);
-        const totalH = toCanvasLen(logoHeight);
-        // Olympic rings total width ≈ 6.44 * ringRadius (with gaps)
-        // Solve: 6.44 * r = sheetWidthPx → r = sheetWidthPx / 6.44
-        const radiusFromWidth = sheetWidthPx / 6.44;
-        // Also limit by available height (rings span ~2.9 * radius vertically)
-        const radiusFromHeight = totalH / 2.9;
-        const ringRadius = Math.min(radiusFromWidth, radiusFromHeight);
-        const strokeW = ringRadius * 0.18;
-        const gap = ringRadius * 0.22; // horizontal gap between ring centers in same row
-
-        const centerX = toCanvasX(0);
-        const centerY = toCanvasY(logoMidY);
-
-        // Top row y, bottom row y
-        const topY = centerY - ringRadius * 0.45;
-        const botY = centerY + ringRadius * 0.45;
-
-        // Horizontal spacing: rings overlap slightly
-        const dx = ringRadius * 2 + gap;
-
-        // Ring centers: top row (blue, black, red), bottom row (yellow, green)
-        const rings = [
-            { x: centerX - dx, y: topY, color: '#0081C8' },  // blue
-            { x: centerX, y: topY, color: '#222222' },  // black (slightly lighter for ice visibility)
-            { x: centerX + dx, y: topY, color: '#EE334E' },  // red
-            { x: centerX - dx / 2, y: botY, color: '#FCB131' },  // yellow
-            { x: centerX + dx / 2, y: botY, color: '#00A651' },  // green
-        ];
-
-        ctx.lineWidth = strokeW;
-        ctx.lineCap = 'round';
-
-        // Draw all rings as simple overlapping circles (no interlocking needed at this scale)
-        // Draw bottom row first, then top row on top
-        // Bottom row
-        for (let i = 3; i <= 4; i++) {
-            ctx.beginPath();
-            ctx.arc(rings[i].x, rings[i].y, ringRadius, 0, Math.PI * 2);
-            ctx.strokeStyle = rings[i].color;
-            ctx.stroke();
-        }
-        // Top row
-        for (let i = 0; i <= 2; i++) {
-            ctx.beginPath();
-            ctx.arc(rings[i].x, rings[i].y, ringRadius, 0, Math.PI * 2);
-            ctx.strokeStyle = rings[i].color;
-            ctx.stroke();
-        }
-
-        // Draw interlocking weave: bottom rings pass IN FRONT of top rings on the right side
-        // For each bottom-top pair, redraw a small arc of the bottom ring over the top ring
-        const pairs = [
-            { bot: 3, top: 0 }, // yellow over blue (right intersection)
-            { bot: 3, top: 1 }, // yellow over black (left intersection)
-            { bot: 4, top: 1 }, // green over black (right intersection)
-            { bot: 4, top: 2 }, // green over red (left intersection)
-        ];
-
-        for (let p = 0; p < pairs.length; p++) {
-            const b = rings[pairs[p].bot];
-            const t = rings[pairs[p].top];
-            // Find the angle from bottom ring center to top ring center
-            const angle = Math.atan2(t.y - b.y, t.x - b.x);
-            // The "in front" arc is on the side closer to the top ring
-            // We draw a small arc segment of the bottom ring that overlaps
-            const arcSpan = 0.45; // radians of arc to redraw
-            // For even index pairs (right side), bottom goes in front
-            // For odd index pairs (left side), top goes in front
-            if (p % 2 === 0) {
-                // Bottom ring in front on right side of intersection
-                ctx.beginPath();
-                ctx.arc(b.x, b.y, ringRadius, angle - arcSpan, angle + arcSpan);
-                ctx.strokeStyle = b.color;
-                ctx.stroke();
-            } else {
-                // Top ring in front on left side of intersection
-                const angle2 = Math.atan2(b.y - t.y, b.x - t.x);
-                ctx.beginPath();
-                ctx.arc(t.x, t.y, ringRadius, angle2 - arcSpan, angle2 + arcSpan);
-                ctx.strokeStyle = t.color;
-                ctx.stroke();
-            }
-        }
-
-        ctx.globalAlpha = 1.0;
-        ctx.restore();
-    }
-
 
     function drawHouse() {
         const cx = toCanvasX(0);
@@ -4046,7 +3945,7 @@
 
     // One panel at a time, over the home screen
     function showLobbyPanel(panelId) {
-        const panels = ['lobby-opening-panel', 'lobby-queue-panel', 'lobby-starting-panel', 'auth-panel', 'lobby-friends-panel', 'lobby-leaderboard-panel', 'lobby-history-panel', 'lobby-best-shots-panel', 'play-friend-panel', 'name-panel'];
+        const panels = ['lobby-opening-panel', 'lobby-queue-panel', 'lobby-starting-panel', 'auth-panel', 'lobby-friends-panel', 'lobby-leaderboard-panel', 'lobby-history-panel', 'lobby-best-shots-panel', 'play-friend-panel', 'name-panel', 'visitors-panel'];
         panels.forEach(id => {
             document.getElementById(id).style.display = id === panelId ? 'flex' : 'none';
         });
@@ -4521,7 +4420,7 @@
         document.getElementById('logged-in-as').textContent = on ? whoText({
             username: localStorage.getItem('curling_username'), name: localStorage.getItem('curling_name'), country: localStorage.getItem('curling_country'),
         }) : '';
-        if (!on) document.getElementById('add-name-btn').style.display = 'none';
+        if (!on) for (const id of ['add-name-btn', 'home-visitors']) document.getElementById(id).style.display = 'none';
         document.getElementById('home-log-in').style.display = on ? 'none' : '';
         document.getElementById('auth-logout').style.display = on ? '' : 'none';
         PushSetup.updateButtons();
@@ -4531,7 +4430,7 @@
         const fresh = !CurlingNetwork.isConnected();
         if (fresh) signedInNow = false;
         return CurlingNetwork.connect(SERVER_URL).then(() => {
-            if (fresh) CurlingNetwork.sendGetGoogleClientId();
+            if (!googleClientId) CurlingNetwork.sendGetGoogleClientId();
             if (isSignedIn() && !signedInNow) CurlingNetwork.sendTokenLogin(localStorage.getItem('curling_token'));
         });
     }
@@ -4952,6 +4851,10 @@
         }
         requestAnimationFrame(tick);
     }
+
+    let googleClientId = null;
+    let googleButtonShown = false;
+    let loadGoogleScript = null;
 
     function setupOnlineHandlers() {
         // ============================================================
@@ -5661,6 +5564,7 @@
                 localStorage.setItem('curling_country', profile.country || '');
                 localStorage.setItem('curling_name', profile.name || '');
                 myProfile = profile;
+                document.getElementById('home-visitors').style.display = profile.isOwner ? '' : 'none';
                 updateHomeAccount();
                 // Accounts from before v140: ask once for what others will see
                 document.getElementById('add-name-btn').style.display = profile.first_name && profile.country ? 'none' : '';
@@ -5707,11 +5611,18 @@
 
         // ---- GOOGLE SIGN-IN HANDLERS ----
         CurlingNetwork.onGoogleClientId(({ clientId }) => {
-            if (!clientId || typeof google === 'undefined') return;
-            const section = document.getElementById('google-signin-section');
-            section.style.display = 'flex';
+            googleClientId = clientId;
+            showGoogleButton();
+        });
+
+        // v142: Needs both our server's answer and Google's script, and either
+        // can be the slow one
+        function showGoogleButton() {
+            if (!googleClientId || googleButtonShown || typeof google === 'undefined' || !google.accounts) return;
+            googleButtonShown = true;
+            document.getElementById('google-signin-section').style.display = 'flex';
             google.accounts.id.initialize({
-                client_id: clientId,
+                client_id: googleClientId,
                 callback: (response) => {
                     _googleCredential = response.credential;
                     sendWhenOnline(() => CurlingNetwork.sendGoogleLogin(response.credential));
@@ -5721,7 +5632,18 @@
                 document.getElementById('google-btn-container'),
                 { theme: 'filled_black', size: 'large', width: 280 }
             );
-        });
+        }
+        loadGoogleScript = () => {
+            if (googleButtonShown || document.getElementById('google-script')) return;
+            const script = document.createElement('script');
+            script.id = 'google-script';
+            script.async = true;
+            script.src = 'https://accounts.google.com/gsi/client';
+            script.onload = showGoogleButton;
+            script.onerror = () => script.remove(); // tried again when the sign-in screen opens
+            document.head.appendChild(script);
+        };
+        loadGoogleScript();
 
         CurlingNetwork.onGoogleNeedsUsername(({ name, firstName, lastName }) => {
             // Hide other auth UI, show username picker
@@ -5869,6 +5791,21 @@
         showNameError('');
         showLobbyPanel('name-panel');
     }
+    homeButton('home-visitors', () => {
+        showLobbyPanel('visitors-panel');
+        CurlingNetwork.sendGetCounts();
+    });
+    document.getElementById('visitors-back').addEventListener('click', () => showWelcome());
+    CurlingNetwork.onCounts(({ days }) => {
+        const n = (d, k) => d.counts[k] || 0;
+        const row = (d) => [
+            new Date(d.day + 'T12:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+            n(d, 'new') + n(d, 'back'), n(d, 'back'), n(d, 'signup'), n(d, 'invite_opened'),
+            n(d, 'computer_start') + ' / ' + n(d, 'computer_done'), n(d, 'online_done'),
+        ];
+        document.getElementById('visitors-rows').innerHTML = days.map(d => '<tr>' + row(d).map(c => `<td>${c}</td>`).join('') + '</tr>').join('')
+            || '<tr><td colspan="7">Nothing counted yet</td></tr>';
+    });
     homeButton('add-name-btn', showNamePanel);
     homeButton('logged-in-as', showNamePanel);
     document.getElementById('name-back').addEventListener('click', () => showWelcome());
@@ -6034,6 +5971,7 @@
     // First time here (or here from an invite)? Open on Sign up.
     function showAuthPanel() {
         showLobbyPanel('auth-panel');
+        loadGoogleScript();
         const tab = localStorage.getItem('curling_has_account') ? 'auth-login-tab' : 'auth-register-tab';
         document.getElementById(tab).click();
     }
@@ -6282,6 +6220,25 @@
     });
 
     // --------------------------------------------------------
+    // v142: VISITOR COUNTS
+    // Adds one to a daily total. Nothing about the person or device is sent.
+    // --------------------------------------------------------
+    function countEvent(name) {
+        try { navigator.sendBeacon('/count', name); } catch (_) { /* only a count */ }
+    }
+
+    (function countVisit() {
+        const KEY = 'curling_last_visit';
+        const today = new Date().toDateString();
+        try {
+            const last = localStorage.getItem(KEY);
+            if (last === today) return;
+            localStorage.setItem(KEY, today);
+            countEvent(last ? 'back' : 'new');
+        } catch (_) { /* storage blocked: not counted */ }
+    })();
+
+    // --------------------------------------------------------
     // GAMES OPENED FROM OUTSIDE
     // ?join=CODE  a friend's link, or an invite alert
     // ?game=CODE  an alert about a game already under way
@@ -6302,6 +6259,7 @@
             return;
         }
         if (!code) return;
+        if (join) countEvent('invite_opened');
         history.replaceState({}, '', window.location.pathname); // a refresh must not repeat it
         if (/^[a-z0-9]{4}$/i.test(code)) openFromAlert(code.toUpperCase(), !!join);
     })();

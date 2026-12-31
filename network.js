@@ -472,6 +472,10 @@ const CurlingNetwork = (() => {
                 if (callbacks.onProfileData) callbacks.onProfileData({ profile: data.profile });
                 break;
 
+            case 'counts':
+                if (callbacks.onCounts) callbacks.onCounts(data);
+                break;
+
             case 'profile_saved':
                 if (callbacks.onProfileSaved) callbacks.onProfileSaved(data);
                 break;
@@ -913,6 +917,8 @@ const CurlingNetwork = (() => {
         sendTokenLogin(token) { send({ type: 'token_login', token }); },
         sendGetProfile() { send({ type: 'get_profile' }); },
         sendUpdateProfile(firstName, lastName, country) { return send({ type: 'update_profile', firstName, lastName, country }); },
+        sendGetCounts() { send({ type: 'get_counts' }); },
+        onCounts(cb) { callbacks.onCounts = cb; },
         onProfileSaved(cb) { callbacks.onProfileSaved = cb; },
         sendGetLeaderboard() { send({ type: 'get_leaderboard' }); },
         sendGetGameHistory() { send({ type: 'get_game_history' }); },

@@ -149,9 +149,35 @@ const PUBLIC_DIR = __dirname; // game files are in same directory
 const PUBLIC_FILES = new Set([
     '/index.html', '/style.css', '/game.js', '/network.js', '/physics.js',
     '/physics-worker.js', '/bot.js', '/bot-engine.js', '/sw.js', '/manifest.json',
-    '/logo.png', '/olympic-rings.svg', '/ccc-final-png_orig.png',
-    '/icon-192.png', '/icon-512.png', '/badge-72.png',
+    '/logo.png', '/ccc-final-png_orig.png',
+    '/icon-48.png', '/icon-180.png', '/icon-192.png', '/icon-512.png', '/icon-maskable-512.png', '/share.jpg', '/badge-72.png',
 ]);
+
+// v142: The preview people see when an invite link is texted to them
+const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+async function invitePreview(html, code) {
+    if (!/^[A-Z0-9]{4}$/.test(code) || !db.isAvailable()) return html;
+    const game = await auth.loadGameState(code);
+    const host = game && game.phase === 'waiting' ? await auth.getProfile(game.red_user_id) : null;
+    if (!host) return html;
+    return html.replace('property="og:title" content="Online Curling"',
+        () => `property="og:title" content="${escapeHtml(host.name)} wants to play you at curling!"`)
+        .replace(/(property="og:description" content=")[^"]*/, '$1Tap to join the game. It\'s free, right in your browser.');
+}
+
+// v142: Daily totals (visits, games, sign-ups). No names, devices or addresses.
+const COUNTED = new Set(['new', 'back', 'invite_opened', 'computer_start', 'computer_done', 'pass_start', 'pass_done']);
+const countDay = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago' }).format(new Date());
+function count(event) {
+    if (!db.isAvailable()) return;
+    db.query(`INSERT INTO daily_counts (day, event, n) VALUES ($1, $2, 1)
+              ON CONFLICT (day, event) DO UPDATE SET n = daily_counts.n + 1`, [countDay(), event])
+        .catch((e) => console.error('Count error:', e.message));
+}
+
+// Whoever OWNER_USERNAME names sees the counts in the app
+const isOwner = (session) => !!session && !!process.env.OWNER_USERNAME &&
+    session.username === process.env.OWNER_USERNAME.trim().toLowerCase();
 
 const httpServer = http.createServer((req, res) => {
     // Serve static files — strip query string FIRST, then check for root
@@ -162,6 +188,17 @@ const httpServer = http.createServer((req, res) => {
     if (filePath === '/healthz') {
         res.writeHead(200, { 'Content-Type': 'text/plain' });
         res.end('ok');
+        return;
+    }
+
+    if (filePath === '/count' && req.method === 'POST') {
+        let body = '';
+        req.on('data', (chunk) => { if (body.length < 40) body += chunk; });
+        req.on('end', () => {
+            if (COUNTED.has(body)) count(body);
+            res.writeHead(204);
+            res.end();
+        });
         return;
     }
 
@@ -192,7 +229,10 @@ const httpServer = http.createServer((req, res) => {
             headers['Cache-Control'] = 'no-cache';
         }
         res.writeHead(200, headers);
-        res.end(data);
+        const join = filePath === '/index.html' && /[?&]join=([a-z0-9]{4})(&|$)/i.exec(req.url);
+        if (!join) { res.end(data); return; }
+        invitePreview(data.toString(), join[1].toUpperCase())
+            .then((html) => res.end(html), () => res.end(data));
     });
 });
 
@@ -781,6 +821,7 @@ function recordRoomResult(room) {
     const redUserId = seatUserId(room, 0);
     const yellowUserId = seatUserId(room, 1);
     if (!redUserId || !yellowUserId || redUserId === yellowUserId) return;
+    count('online_done');
     auth.recordGameResult(redUserId, yellowUserId, room.state.redScore, room.state.yellowScore, room.state.currentEnd)
         .then(ratingResult => {
             if (!ratingResult) return;
@@ -1650,6 +1691,7 @@ async function handleMessage(ws, message) {
             if (result.error) {
                 send(ws, { type: 'auth_error', error: result.error });
             } else {
+                count('signup');
                 playerSessions.set(ws, { userId: result.userId, username: result.username });
                 onlineUsers.set(result.userId, ws);
                 broadcastPresenceToFriends(result.userId, 'online');
@@ -1716,7 +1758,24 @@ async function handleMessage(ws, message) {
                 break;
             }
             const profile = await auth.getProfile(session.userId);
+            if (profile) profile.isOwner = isOwner(session);
             send(ws, { type: 'profile_data', profile });
+            break;
+        }
+
+        case 'get_counts': {
+            if (!isOwner(playerSessions.get(ws)) || !db.isAvailable()) break;
+            try {
+                const { rows } = await db.query('SELECT day, event, n FROM daily_counts ORDER BY day DESC LIMIT 300');
+                const days = new Map();
+                for (const r of rows) {
+                    if (!days.has(r.day)) days.set(r.day, { day: r.day, counts: {} });
+                    days.get(r.day).counts[r.event] = r.n;
+                }
+                send(ws, { type: 'counts', days: [...days.values()].slice(0, 30) });
+            } catch (e) {
+                console.error('Get counts error:', e.message);
+            }
             break;
         }
 
@@ -2079,6 +2138,7 @@ async function handleMessage(ws, message) {
                 if (result.error) {
                     send(ws, { type: 'auth_error', error: result.error });
                 } else {
+                    count('signup');
                     playerSessions.set(ws, { userId: result.userId, username: result.username });
                     onlineUsers.set(result.userId, ws);
                     broadcastPresenceToFriends(result.userId, 'online');

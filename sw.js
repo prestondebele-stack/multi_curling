@@ -1,5 +1,5 @@
 // Service Worker for Online Curling PWA
-const CACHE_NAME = 'curling-v141';
+const CACHE_NAME = 'curling-v142';
 const ASSETS = [
     './',
     './index.html',
@@ -10,7 +10,6 @@ const ASSETS = [
     './bot.js',
     './network.js',
     './game.js',
-    './olympic-rings.svg',
     './logo.png',
     './icon-192.png',
     './badge-72.png',
@@ -44,6 +43,7 @@ self.addEventListener('activate', (event) => {
 
 // Fetch: network-first strategy for HTML, cache-first for assets
 self.addEventListener('fetch', (event) => {
+    if (event.request.method !== 'GET') return;
     const url = new URL(event.request.url);
 
     // HTML pages: try network first, fall back to cache
