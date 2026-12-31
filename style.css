@@ -3338,6 +3338,6 @@ body.lesson #ends-selector-local,
 body.lesson #local-new-game,
 body.lesson #split-setting,
 body.lesson #line-bar-setting { display: none !important; }
-body.lesson-preset #aim-control,
-body.lesson-preset #controls-panel .two-col,
-body.lesson-preset #weight-control { opacity: 0.45; pointer-events: none; }
+body.lesson-lock-aim #aim-control,
+body.lesson-lock-spin #controls-panel .two-col,
+body.lesson-lock-weight #weight-control { opacity: 0.45; pointer-events: none; }

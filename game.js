@@ -6231,7 +6231,7 @@
         const total = CurlingLessons.LESSONS.length;
         const done = lessonsDone().length;
         document.getElementById('welcome-learn-desc').textContent =
-            done === 0 ? 'Five quick lessons' : done < total ? `${done} of ${total} done` : 'All done \u2713';
+            done === 0 ? 'Quick lessons' : done < total ? `${done} of ${total} done` : 'All done \u2713';
     }
 
     document.getElementById('welcome-1p').addEventListener('click', () => {
@@ -6246,7 +6246,8 @@
 
     // --------------------------------------------------------
     // v143: LEARN TO CURL (the lessons themselves are in lessons.js)
-    // A lesson is one red throw on a prepared sheet. Nothing is saved but which
+    // A lesson is one red throw on a prepared sheet, or a few set throws whose
+    // paths stay on the ice to compare. Nothing is saved but which
     // lessons are done; a game against the computer waits where it was.
     // --------------------------------------------------------
     const LESSONS_KEY = 'curling_lessons_done';
@@ -6258,31 +6259,37 @@
         } catch (_) { return []; }
     }
 
-    function startLesson(lesson) {
+    let lessonPaths = []; // [{ label, points }] thrown so far in this lesson
+
+    function startLesson(lesson, step = 0) {
+        if (step === 0) lessonPaths = [];
         LocalGame.park();
         try { localStorage.setItem('curling_tutorial_done', '1'); } catch (_) { } // the lessons cover those tips
         for (const id of ['game-over-screen', 'end-summary-overlay']) document.getElementById(id).style.display = 'none';
         gameState.botMode = false;
         resetGame();
         gameState.lesson = lesson;
+        gameState._lessonStep = step;
         // Late in an end, so the free guard rule stays out of the way
         gameState.redThrown = 6;
         gameState.yellowThrown = 7;
         gameState.hammer = lesson.hammer ? TEAMS.RED : TEAMS.YELLOW;
         gameState.stones = lesson.stones.map(s => createStone(s.team === 'red' ? TEAMS.RED : TEAMS.YELLOW, s.x, s.y));
         document.body.classList.add('lesson');
-        document.body.classList.toggle('lesson-preset', !!lesson.preset);
+        const { preset, text } = lesson.steps ? lesson.steps[step] : lesson;
+        for (const id of lesson.steps ? ['aim', 'spin', 'weight'] : lesson.lock || []) document.body.classList.add('lesson-lock-' + id);
         updateUI();
         setupTurnControls();
-        if (lesson.preset) {
-            for (const [id, value] of [['aim-slider', lesson.preset.aim], ['weight-slider', lesson.preset.weight]]) {
+        if (preset) {
+            for (const [id, value] of [['aim-slider', preset.aim], ['weight-slider', preset.weight]]) {
+                if (value === undefined) continue;
                 const slider = document.getElementById(id);
                 slider.value = value;
                 slider.dispatchEvent(new Event('input'));
             }
-            document.getElementById('spin-cw').click();
+            if (preset.spin) document.getElementById(preset.spin > 0 ? 'spin-cw' : 'spin-ccw').click();
         }
-        showLessonCard('', lesson.text, [['Skip', () => nextLesson(lesson)]]);
+        showLessonCard('', text, [['Skip', () => nextLesson(lesson)]]);
     }
 
     // The rock has stopped (or left play)
@@ -6291,7 +6298,15 @@
         if (gameState._lessonOver) return;
         gameState._lessonOver = true;
         const rock = gameState.deliveredStone;
-        const { ok, text } = lesson.judge({ rock, others: gameState.stones.filter(s => s !== rock) });
+        const step = lesson.steps && lesson.steps[gameState._lessonStep];
+        lessonPaths.push({ label: step ? step.label : '', points: stoneTrail.slice() });
+        if (step && gameState._lessonStep < lesson.steps.length - 1) {
+            showLessonCard('good', step.after, [['Skip', () => nextLesson(lesson)], ['Next', () => startLesson(lesson, gameState._lessonStep + 1)]]);
+            return;
+        }
+        const { ok, text } = step ? { ok: true, text: step.after } : lesson.judge({
+            rock, others: gameState.stones.filter(s => s !== rock), shot: lessonShot(),
+        });
         if (!ok) {
             showLessonCard('try', text, [['Skip', () => nextLesson(lesson)], ['Try again', () => startLesson(lesson)]]);
             return;
@@ -6306,6 +6321,12 @@
             last ? ['Play the computer', () => document.getElementById('mode-1p').click()] : ['Next lesson', () => nextLesson(lesson)],
         ]);
     }
+
+    const lessonShot = () => ({
+        aim: parseFloat(document.getElementById('aim-slider').value),
+        weight: parseFloat(document.getElementById('weight-slider').value),
+        spin: document.getElementById('spin-cw').classList.contains('active') ? 1 : -1,
+    });
 
     function nextLesson(lesson) {
         const next = CurlingLessons.LESSONS[CurlingLessons.LESSONS.indexOf(lesson) + 1];
@@ -6331,12 +6352,71 @@
     }
 
     function hideLesson() {
-        document.body.classList.remove('lesson', 'lesson-preset');
+        document.body.classList.remove('lesson', 'lesson-lock-aim', 'lesson-lock-spin', 'lesson-lock-weight');
         document.getElementById('lesson-card').className = '';
+    }
+
+    function drawLessonGuides() {
+        const lesson = gameState.lesson;
+        if (!lesson) return;
+        ctx.save();
+        ctx.lineCap = ctx.lineJoin = 'round';
+        // After the throw: where it was aimed, against where it went
+        if (gameState._lessonOver) {
+            const a = lessonShot().aim * Math.PI / 180;
+            ctx.strokeStyle = 'rgba(0, 0, 0, 0.6)';
+            ctx.lineWidth = 2;
+            ctx.setLineDash([8, 6]);
+            ctx.beginPath();
+            ctx.moveTo(toCanvasX(0), toCanvasY(1));
+            ctx.lineTo(toCanvasX(Math.tan(a) * (P.farTeeLine - 1)), toCanvasY(P.farTeeLine));
+            ctx.stroke();
+            ctx.setLineDash([]);
+        }
+        const colors = ['#c62828', '#6a1b9a'];
+        lessonPaths.forEach(({ label, points }, i) => {
+            if (points.length < 2) return;
+            ctx.strokeStyle = ctx.fillStyle = colors[i % colors.length];
+            ctx.lineWidth = 4;
+            ctx.beginPath();
+            points.forEach((p, n) => ctx[n ? 'lineTo' : 'moveTo'](toCanvasX(p.x), toCanvasY(p.y)));
+            ctx.stroke();
+            if (!label) return;
+            // Beside the path, in front of the rings, on the side it curled to
+            const at = points.find(p => p.y > P.farTeeLine - HOUSE.twelveFoot - 0.7) || points[points.length - 1];
+            const right = points[points.length - 1].x >= 0 && label !== 'Fast';
+            ctx.font = 'bold 15px "Segoe UI", system-ui, sans-serif';
+            ctx.textAlign = right ? 'left' : 'right';
+            ctx.fillText(label, toCanvasX(at.x) + (right ? 9 : -9), toCanvasY(at.y));
+        });
+        if (lesson.broom && gameState.phase === 'aiming' && handlePicked()) drawLessonBroom();
+        ctx.restore();
+    }
+
+    // The broom a skip holds as the target: aim here and the rock curls back
+    function drawLessonBroom() {
+        const { aim, weight, spin } = lessonShot();
+        const target = CurlingLessons.aimFor(weight, spin);
+        const x = toCanvasX(Math.tan(target * Math.PI / 180) * (P.farTeeLine - 1));
+        const y = toCanvasY(P.farTeeLine);
+        const on = Math.abs(aim - target) < 0.2;
+        ctx.fillStyle = on ? 'rgba(67, 160, 71, 0.95)' : 'rgba(255, 179, 0, 0.95)';
+        ctx.strokeStyle = '#222';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(x, y, 15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.font = '17px "Segoe UI Emoji", "Apple Color Emoji", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#000';
+        ctx.fillText('\u{1F9F9}', x, y + 1);
     }
 
     // Where the rock should stop, marked on the ice until it's thrown
     function drawLessonZone() {
+        drawLessonGuides();
         const zone = gameState.lesson && gameState.phase === 'aiming' && gameState.lesson.zone;
         if (!zone) return;
         ctx.save();
