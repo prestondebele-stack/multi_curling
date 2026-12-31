@@ -687,3 +687,65 @@ test('invite link: says who sent it before signing up, and when the game is gone
     assert.equal((await friend.next('invite_info')).found, false);
     host.close(); friend.close();
 });
+
+// ---- v140: names, flags and friend requests ----
+
+async function newPerson(username, firstName, lastName, country) {
+    const c = new Client(username);
+    await c.open();
+    c.username = username + Date.now() % 100000;
+    c.send({ type: 'register', username: c.username, password: 'pass1234', firstName, lastName, country });
+    await c.next('auth_success');
+    c.send({ type: 'get_profile' });
+    c.profile = (await c.next('profile_data')).profile;
+    return c;
+}
+
+test('names: two Brian D.s are told apart, and the last name stays private', async () => {
+    const one = await newPerson('brianone', 'Brian', 'Dahl', 'CA');
+    const two = await newPerson('briantwo', 'Brian', 'Dunn', 'SC');
+    assert.equal(one.profile.name, 'Brian D.');
+    const me = await newUser('se');
+    me.send({ type: 'search_users', query: 'brian d' });
+    const { results } = await me.next('search_results');
+    const found = [one, two].map(p => results.find(r => r.username === p.username));
+    assert.deepEqual(found.map(r => [r.name, r.country]), [['Brian D.', 'CA'], ['Brian D.', 'SC']]);
+    assert.ok(!/Dahl|Dunn/.test(JSON.stringify(results)));
+    me.send({ type: 'search_users', query: '@' + two.username });
+    assert.equal((await me.next('search_results')).results[0].username, two.username);
+    [one, two, me].forEach(c => c.close());
+});
+
+test('names: an older account can add its name and flag; markup and bad countries are refused', async () => {
+    const c = await newPerson('older', '', '', '');
+    assert.equal(c.profile.name, c.username);
+    const save = async (firstName, lastName, country) => {
+        c.send({ type: 'update_profile', firstName, lastName, country });
+        return c.next('profile_saved');
+    };
+    assert.ok((await save('<>', 'X', 'US')).error);
+    assert.ok((await save('Ann', 'X', '"><')).error);
+    assert.equal((await save('<b>Ann-Li</b>', "O'Neil", 'US')).profile.name, 'bAnn-Lib O.');
+    const { profile } = await save('Åsa', 'öberg', 'SE');
+    assert.deepEqual([profile.name, profile.country], ['Åsa Ö.', 'SE']);
+    c.close();
+});
+
+test('messages about friends: request and acceptance are clear on screen and as alerts', async () => {
+    const a = await newPerson('asker', 'Brian', 'Dahl', 'CA');
+    const b = await newPerson('answerer', 'Kari', 'Moe', 'NO');
+    a.send({ type: 'send_friend_request', username: b.username });
+    assert.equal((await a.next('friend_request_sent')).name, 'Kari M.');
+    const req = await b.next('friend_request_received');
+    assert.deepEqual([req.name, req.username, req.country], ['Brian D.', a.username, 'CA']);
+    await waitUntil(() => pushes.some(p => p.kind === 'friend' && p.body.includes(`Brian D. (@${a.username}) from Canada wants to be your friend`)), 3000, 'request alert');
+    b.send({ type: 'get_pending_requests' });
+    assert.equal((await b.next('pending_requests')).incoming[0].name, 'Brian D.');
+    b.send({ type: 'accept_friend_request', fromUserId: req.fromUserId });
+    assert.equal((await a.next('friend_request_accepted')).name, 'Kari M.');
+    assert.equal((await b.next('friend_request_accepted')).name, 'Brian D.');
+    await waitUntil(() => pushes.some(p => p.kind === 'friend' && p.body.includes(`(@${b.username}) from Norway accepted`)), 3000, 'accepted alert');
+    a.send({ type: 'get_friends_list' });
+    assert.deepEqual((await a.next('friends_list')).friends.map(f => [f.name, f.country]), [['Kari M.', 'NO']]);
+    a.close(); b.close();
+});

@@ -443,7 +443,31 @@ function seatUserId(room, idx) {
 
 function seatUsername(room, idx) {
     const s = (room.players[idx] && playerSessions.get(room.players[idx])) || room.sessions[idx];
-    return (s && s.username) || null;
+    return s && s.username ? auth.nameOf(s.userId, s.username) : null;
+}
+
+// v140: "Brian D. (@brian22) from Canada", for people who may not know each other yet
+function introduce(row) {
+    const name = auth.publicName(row);
+    let from = '';
+    try {
+        if (row.country) from = ' from ' + (row.country === 'SC' ? 'Scotland' : new Intl.DisplayNames(['en'], { type: 'region' }).of(row.country));
+    } catch (_) { /* unknown code */ }
+    return (name === row.username ? name : `${name} (@${row.username})`) + from;
+}
+
+const PERSON = 'id, username, first_name, last_name, country, rating';
+async function getPerson(userId) {
+    return (await db.query(`SELECT ${PERSON} FROM users WHERE id = $1`, [userId])).rows[0];
+}
+const personFields = (row) => ({ username: row.username, name: auth.publicName(row), country: row.country || '' });
+
+// Both players hear that they are friends; the one who asked also gets an alert
+function announceFriends(asker, answerer) {
+    send(onlineUsers.get(answerer.id), { type: 'friend_request_accepted', userId: asker.id, ...personFields(asker) });
+    send(onlineUsers.get(asker.id), { type: 'friend_request_accepted', userId: answerer.id, ...personFields(answerer) });
+    sendPushNotification(asker.id, 'You\'re now friends 🤝',
+        `${introduce(answerer)} accepted your friend request. Tap to invite them to a game.`, { kind: 'friend', fromUserId: answerer.id });
 }
 
 // Seat is "active" = socket open, page visible, and heard from recently.
@@ -525,6 +549,7 @@ async function getSeatInfo(room, idx) {
             if (profile) {
                 return {
                     username: profile.username,
+                    name: profile.name,
                     rank: profile.rank || auth.getRank(profile.rating || 1200),
                     country: profile.country || '',
                 };
@@ -687,12 +712,12 @@ async function attachJoinerToAsyncGame(ws, session, gameCode) {
                 seatToken: room.seatTokens[0], gameState: buildSnapshot(room, 0),
             });
         }
-        send(creatorWs, { type: 'invite_accepted', username: session.username, gameCode });
+        send(creatorWs, { type: 'invite_accepted', username: auth.nameOf(session.userId, session.username), gameCode });
     }
     if (!isSeatActive(room, 0) && room.redUserId) {
         markPushed(room, 'join');
         sendPushNotification(room.redUserId, 'Game on! 🥌',
-            `${session.username} joined your game — it's your turn.`, { gameCode, kind: 'turn' });
+            `${auth.nameOf(session.userId, session.username)} joined your game — it's your turn.`, { gameCode, kind: 'turn' });
     }
 
     persistRoom(room);
@@ -843,6 +868,7 @@ async function getPlayerInfo(ws) {
         const profile = await auth.getProfile(session.userId);
         return {
             username: session.username,
+            name: profile ? profile.name : session.username,
             rank: profile ? profile.rank : auth.getRank(1200),
             country: profile ? (profile.country || '') : '',
         };
@@ -1694,6 +1720,18 @@ async function handleMessage(ws, message) {
             break;
         }
 
+        case 'update_profile': {
+            const session = playerSessions.get(ws);
+            if (!session || !db.isAvailable()) { send(ws, { type: 'profile_saved', error: 'Please log in again' }); break; }
+            try {
+                send(ws, { type: 'profile_saved', ...await auth.updateProfile(session.userId, data.firstName, data.lastName, data.country) });
+            } catch (e) {
+                console.error('Update profile error:', e.message);
+                send(ws, { type: 'profile_saved', error: 'Could not save. Please try again.' });
+            }
+            break;
+        }
+
         case 'get_leaderboard': {
             const session = playerSessions.get(ws);
             if (!session || !db.isAvailable()) { send(ws, { type: 'leaderboard', players: [] }); break; }
@@ -1922,7 +1960,7 @@ async function handleMessage(ws, message) {
                 send(ws, { type: 'invite_declined' });
                 forgetInvites(declineCode); // they can be asked again
                 const ownerWs = onlineUsers.get(result.rows[0].red_user_id);
-                if (ownerWs) send(ownerWs, { type: 'game_invite_denied', byUsername: session.username });
+                if (ownerWs) send(ownerWs, { type: 'game_invite_denied', byUsername: auth.nameOf(session.userId, session.username) });
                 console.log(`[ASYNC] ${session.username} declined invite for game ${declineCode}`);
             } catch (e) {
                 console.error('Decline invite error:', e.message);
@@ -1952,7 +1990,7 @@ async function handleMessage(ws, message) {
                     const playerIdx = getPlayerIndex(room, ws);
                     const opponent = getOpponent(room, ws);
                     if (opponent && opponent.readyState === WebSocket.OPEN) {
-                        send(opponent, { type: 'opponent_forfeited', username: session.username, gameCode });
+                        send(opponent, { type: 'opponent_forfeited', username: auth.nameOf(session.userId, session.username), gameCode });
                         playerRooms.delete(opponent);
                     }
                     if (playerIdx !== -1) room.players[playerIdx] = null;
@@ -1964,7 +2002,7 @@ async function handleMessage(ws, message) {
                 // Push notify opponent if offline
                 if (result.opponentId) {
                     sendPushNotification(result.opponentId, "Game Forfeited",
-                        `${session.username} forfeited. You win!`);
+                        `${auth.nameOf(session.userId, session.username)} forfeited. You win!`);
                 }
 
                 send(ws, { type: 'game_forfeited' });
@@ -2037,7 +2075,7 @@ async function handleMessage(ws, message) {
             }
             try {
                 const tokenInfo = await verifyGoogleToken(data.credential);
-                const result = await auth.googleRegister(tokenInfo.googleId, data.username, data.country, tokenInfo.firstName, tokenInfo.lastName);
+                const result = await auth.googleRegister(tokenInfo.googleId, data.username, data.country, data.firstName || tokenInfo.firstName, data.firstName ? data.lastName : tokenInfo.lastName);
                 if (result.error) {
                     send(ws, { type: 'auth_error', error: result.error });
                 } else {
@@ -2113,13 +2151,14 @@ async function handleMessage(ws, message) {
         case 'send_friend_request': {
             const session = playerSessions.get(ws);
             if (!session || !db.isAvailable()) { send(ws, { type: 'friend_request_error', error: 'Must be logged in' }); break; }
-            const targetName = (data.username || '').trim().toLowerCase();
+            const targetName = String(data.username || '').trim().replace(/^@/, '').toLowerCase();
             if (!targetName) { send(ws, { type: 'friend_request_error', error: 'Username required' }); break; }
             if (targetName === session.username) { send(ws, { type: 'friend_request_error', error: 'Cannot add yourself' }); break; }
             try {
-                const userResult = await db.query('SELECT id, username FROM users WHERE username = $1', [targetName]);
+                const userResult = await db.query(`SELECT ${PERSON} FROM users WHERE username = $1`, [targetName]);
                 if (userResult.rows.length === 0) { send(ws, { type: 'friend_request_error', error: 'User not found' }); break; }
                 const target = userResult.rows[0];
+                const me = await getPerson(session.userId);
                 // Check existing friendship
                 const existing = await db.query(
                     'SELECT * FROM friendships WHERE (user_id = $1 AND friend_id = $2) OR (user_id = $2 AND friend_id = $1)',
@@ -2132,18 +2171,17 @@ async function handleMessage(ws, message) {
                     if (row.user_id === target.id && row.friend_id === session.userId && row.status === 'pending') {
                         // Auto-accept
                         await db.query('UPDATE friendships SET status = $1 WHERE id = $2', ['accepted', row.id]);
-                        send(ws, { type: 'friend_request_accepted', userId: target.id, username: target.username });
-                        const targetWs = onlineUsers.get(target.id);
-                        if (targetWs) send(targetWs, { type: 'friend_request_accepted', userId: session.userId, username: session.username });
+                        announceFriends(target, me);
                         break;
                     }
                     send(ws, { type: 'friend_request_error', error: 'Request already pending' }); break;
                 }
                 await db.query('INSERT INTO friendships (user_id, friend_id, status) VALUES ($1, $2, $3)', [session.userId, target.id, 'pending']);
-                send(ws, { type: 'friend_request_sent', username: target.username });
+                send(ws, { type: 'friend_request_sent', ...personFields(target) });
                 const targetWs = onlineUsers.get(target.id);
-                if (targetWs) send(targetWs, { type: 'friend_request_received', fromUserId: session.userId, fromUsername: session.username });
-                sendPushNotification(target.id, 'Friend Request', `${session.username} sent you a friend request!`);
+                if (targetWs) send(targetWs, { type: 'friend_request_received', fromUserId: session.userId, ...personFields(me) });
+                sendPushNotification(target.id, 'New friend request 🤝',
+                    `${introduce(me)} wants to be your friend. Tap to answer.`, { kind: 'friend', fromUserId: session.userId });
             } catch (e) {
                 console.error('Friend request error:', e.message);
                 send(ws, { type: 'friend_request_error', error: 'Failed to send request' });
@@ -2160,12 +2198,7 @@ async function handleMessage(ws, message) {
                     ['accepted', data.fromUserId, session.userId, 'pending']
                 );
                 if (result.rows.length === 0) break;
-                // Get the requester's username
-                const reqResult = await db.query('SELECT username FROM users WHERE id = $1', [data.fromUserId]);
-                const fromUsername = reqResult.rows[0]?.username || '';
-                send(ws, { type: 'friend_request_accepted', userId: data.fromUserId, username: fromUsername });
-                const fromWs = onlineUsers.get(data.fromUserId);
-                if (fromWs) send(fromWs, { type: 'friend_request_accepted', userId: session.userId, username: session.username });
+                announceFriends(await getPerson(data.fromUserId), await getPerson(session.userId));
             } catch (e) {
                 console.error('Accept friend request error:', e.message);
             }
@@ -2216,7 +2249,7 @@ async function handleMessage(ws, message) {
             if (!session || !db.isAvailable()) { send(ws, { type: 'friends_list', friends: [] }); break; }
             try {
                 const result = await db.query(
-                    `SELECT u.id, u.username, u.rating
+                    `SELECT u.id, u.username, u.first_name, u.last_name, u.country, u.rating
                      FROM friendships f
                      JOIN users u ON u.id = CASE WHEN f.user_id = $1 THEN f.friend_id ELSE f.user_id END
                      WHERE (f.user_id = $1 OR f.friend_id = $1) AND f.status = 'accepted'
@@ -2225,7 +2258,7 @@ async function handleMessage(ws, message) {
                 );
                 const friends = result.rows.map(row => ({
                     userId: row.id,
-                    username: row.username,
+                    ...personFields(row),
                     rank: auth.getRank(row.rating),
                     status: getUserStatus(row.id),
                 }));
@@ -2242,14 +2275,14 @@ async function handleMessage(ws, message) {
             if (!session || !db.isAvailable()) { send(ws, { type: 'pending_requests', incoming: [], outgoing: [] }); break; }
             try {
                 const incoming = await db.query(
-                    `SELECT u.id, u.username, u.rating FROM friendships f
+                    `SELECT u.id, u.username, u.first_name, u.last_name, u.country, u.rating FROM friendships f
                      JOIN users u ON u.id = f.user_id
                      WHERE f.friend_id = $1 AND f.status = 'pending'
                      ORDER BY f.created_at DESC`,
                     [session.userId]
                 );
                 const outgoing = await db.query(
-                    `SELECT u.id, u.username FROM friendships f
+                    `SELECT u.id, u.username, u.first_name, u.last_name, u.country FROM friendships f
                      JOIN users u ON u.id = f.friend_id
                      WHERE f.user_id = $1 AND f.status = 'pending'
                      ORDER BY f.created_at DESC`,
@@ -2257,8 +2290,8 @@ async function handleMessage(ws, message) {
                 );
                 send(ws, {
                     type: 'pending_requests',
-                    incoming: incoming.rows.map(r => ({ id: r.id, username: r.username, rank: auth.getRank(r.rating) })),
-                    outgoing: outgoing.rows.map(r => ({ id: r.id, username: r.username })),
+                    incoming: incoming.rows.map(r => ({ id: r.id, ...personFields(r), rank: auth.getRank(r.rating) })),
+                    outgoing: outgoing.rows.map(r => ({ id: r.id, ...personFields(r) })),
                 });
             } catch (e) {
                 console.error('Get pending requests error:', e.message);
@@ -2331,8 +2364,8 @@ async function handleMessage(ws, message) {
 
             // Get target username and create invite
             try {
-                const targetResult = await db.query('SELECT username FROM users WHERE id = $1', [toUserId]);
-                const toUsername = targetResult.rows[0]?.username || '';
+                const target = await getPerson(toUserId);
+                const toUsername = target ? target.username : '';
                 const inviteId = uuidv4();
                 pendingInvites.set(inviteId, {
                     fromUserId: session.userId, fromUsername: session.username,
@@ -2347,7 +2380,7 @@ async function handleMessage(ws, message) {
                         [toUsername, toUserId, asyncCode, 'waiting']
                     );
                 }
-                send(ws, { type: 'game_invite_sent', inviteId, toUsername });
+                send(ws, { type: 'game_invite_sent', inviteId, toUsername: target ? auth.publicName(target) : '' });
 
                 // Get sender's rank for the invite display
                 const profile = await auth.getProfile(session.userId);
@@ -2355,11 +2388,11 @@ async function handleMessage(ws, message) {
 
                 // v124: Send to target if online
                 if (toWs && toWs.readyState === WebSocket.OPEN) {
-                    send(toWs, { type: 'game_invite_received', inviteId, fromUserId: session.userId, fromUsername: session.username, fromRank, gameCode: asyncCode });
+                    send(toWs, { type: 'game_invite_received', inviteId, fromUserId: session.userId, fromUsername: auth.nameOf(session.userId, session.username), fromRank, gameCode: asyncCode });
                 }
 
                 // Push notify
-                sendPushNotification(toUserId, `${session.username} wants to play`,
+                sendPushNotification(toUserId, `${auth.nameOf(session.userId, session.username)} wants to play`,
                     'Tap to start your curling game.', asyncCode ? { gameCode: asyncCode, kind: 'invite' } : undefined);
             } catch (e) {
                 console.error('Send game invite error:', e.message);
@@ -2424,7 +2457,7 @@ async function handleMessage(ws, message) {
             if (!invite) break;
             pendingInvites.delete(data.inviteId);
             const fromWs = onlineUsers.get(invite.fromUserId);
-            if (fromWs) send(fromWs, { type: 'game_invite_denied', inviteId: data.inviteId, byUsername: session.username });
+            if (fromWs) send(fromWs, { type: 'game_invite_denied', inviteId: data.inviteId, byUsername: auth.nameOf(session.userId, session.username) });
             break;
         }
 
@@ -2659,11 +2692,11 @@ async function handleMessage(ws, message) {
             // In this game, in another one or on the home screen: they see it now
             const inGame = room.players[oppIdx];
             const opponent = isOpen(inGame) ? inGame : onlineUsers.get(oppUserId);
-            send(opponent, { type: 'chat_message', text: data.text, from: session ? session.username : 'Opponent', gameCode: code });
+            send(opponent, { type: 'chat_message', text: data.text, from: session ? auth.nameOf(session.userId, session.username) : 'Opponent', gameCode: code });
             if (opponent !== inGame) send(opponent, { type: 'my_games_changed' });
             // v136: Away? Then the message arrives as a notification
             if (session && !isSeatActive(room, oppIdx)) {
-                sendPushNotification(oppUserId, session.username, data.text, { gameCode: room.code, kind: 'chat' });
+                sendPushNotification(oppUserId, auth.nameOf(session.userId, session.username), data.text, { gameCode: room.code, kind: 'chat' });
             }
             break;
         }
@@ -2675,7 +2708,7 @@ async function handleMessage(ws, message) {
             const game = await auth.loadGameState(code);
             // Only an open invite tells a name
             const host = game && game.phase === 'waiting' ? await auth.getProfile(game.red_user_id) : null;
-            send(ws, { type: 'invite_info', code, found: !!game, from: host ? host.username : null });
+            send(ws, { type: 'invite_info', code, found: !!game, from: host ? host.name : null });
             break;
         }
 
@@ -2872,8 +2905,8 @@ const staleReminderInterval = setInterval(async () => {
             // Look up opponent username for a friendlier message
             let oppName = 'Your opponent';
             try {
-                const userResult = await db.query('SELECT username FROM users WHERE id = $1', [opponentUserId]);
-                if (userResult.rows.length > 0) oppName = userResult.rows[0].username;
+                const opp = await getPerson(opponentUserId);
+                if (opp) oppName = auth.publicName(opp);
             } catch (_) { /* ignore */ }
             const score = `${game.red_score}-${game.yellow_score}`;
             const endInfo = `End ${game.current_end}/${game.total_ends}`;

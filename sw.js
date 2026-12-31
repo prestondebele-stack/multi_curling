@@ -128,13 +128,14 @@ self.addEventListener('push', (event) => {
             badge: './badge-72.png',
             // One notification per game; a newer turn replaces the older one
             // (messages get their own, so they never replace a turn alert)
-            tag: gameCode ? `${data.kind === 'chat' ? 'chat' : 'game'}-${gameCode}` : 'curling',
+            tag: data.kind === 'friend' ? `friend-${data.fromUserId}` : gameCode ? `${data.kind === 'chat' ? 'chat' : 'game'}-${gameCode}` : 'curling',
             renotify: true,
             requireInteraction: false,
             vibrate: [200, 100, 200],
             timestamp: Date.now(),
             data: { gameCode, kind: data.kind },
-            actions: gameCode ? [{ action: 'play', title: 'Play now' }] : [],
+            actions: gameCode ? [{ action: 'play', title: 'Play now' }]
+                : data.kind === 'friend' ? [{ action: 'open', title: 'Open' }] : [],
         });
     })());
 });
@@ -145,7 +146,7 @@ self.addEventListener('notificationclick', (event) => {
     event.notification.close();
     const gameCode = event.notification.data?.gameCode || '';
     const kind = event.notification.data?.kind; // an invite is joined, a game is resumed
-    const targetUrl = gameCode ? `./?${kind === 'invite' ? 'join' : 'game'}=${gameCode}` : './';
+    const targetUrl = kind === 'friend' ? './?friends=1' : gameCode ? `./?${kind === 'invite' ? 'join' : 'game'}=${gameCode}` : './';
 
     event.waitUntil((async () => {
         if (self.navigator && 'clearAppBadge' in self.navigator) {
@@ -156,6 +157,7 @@ self.addEventListener('notificationclick', (event) => {
         if (client) {
             await client.focus();
             if (gameCode) client.postMessage({ type: 'open_game', gameCode, kind });
+            else if (kind === 'friend') client.postMessage({ type: 'open_friends' });
             return;
         }
         await self.clients.openWindow(targetUrl);

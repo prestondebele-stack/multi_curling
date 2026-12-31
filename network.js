@@ -472,6 +472,10 @@ const CurlingNetwork = (() => {
                 if (callbacks.onProfileData) callbacks.onProfileData({ profile: data.profile });
                 break;
 
+            case 'profile_saved':
+                if (callbacks.onProfileSaved) callbacks.onProfileSaved(data);
+                break;
+
             case 'leaderboard':
                 if (callbacks.onLeaderboard) callbacks.onLeaderboard({ players: data.players || [] });
                 break;
@@ -512,13 +516,13 @@ const CurlingNetwork = (() => {
                 if (callbacks.onPendingRequests) callbacks.onPendingRequests({ incoming: data.incoming, outgoing: data.outgoing });
                 break;
             case 'friend_request_sent':
-                if (callbacks.onFriendRequestSent) callbacks.onFriendRequestSent({ username: data.username });
+                if (callbacks.onFriendRequestSent) callbacks.onFriendRequestSent(data);
                 break;
             case 'friend_request_received':
-                if (callbacks.onFriendRequestReceived) callbacks.onFriendRequestReceived({ fromUserId: data.fromUserId, fromUsername: data.fromUsername });
+                if (callbacks.onFriendRequestReceived) callbacks.onFriendRequestReceived(data);
                 break;
             case 'friend_request_accepted':
-                if (callbacks.onFriendRequestAccepted) callbacks.onFriendRequestAccepted({ userId: data.userId, username: data.username });
+                if (callbacks.onFriendRequestAccepted) callbacks.onFriendRequestAccepted(data);
                 break;
             case 'friend_request_denied':
                 if (callbacks.onFriendRequestDenied) callbacks.onFriendRequestDenied({ userId: data.userId });
@@ -908,13 +912,15 @@ const CurlingNetwork = (() => {
         sendRegister(username, password, country, securityQuestion, securityAnswer, firstName, lastName) { send({ type: 'register', username, password, country, securityQuestion, securityAnswer, firstName, lastName }); },
         sendTokenLogin(token) { send({ type: 'token_login', token }); },
         sendGetProfile() { send({ type: 'get_profile' }); },
+        sendUpdateProfile(firstName, lastName, country) { return send({ type: 'update_profile', firstName, lastName, country }); },
+        onProfileSaved(cb) { callbacks.onProfileSaved = cb; },
         sendGetLeaderboard() { send({ type: 'get_leaderboard' }); },
         sendGetGameHistory() { send({ type: 'get_game_history' }); },
         sendGetSecurityQuestion(username) { send({ type: 'get_security_question', username }); },
         sendResetPassword(username, answer, newPassword) { send({ type: 'reset_password', username, answer, newPassword }); },
         sendGetGoogleClientId() { send({ type: 'get_google_client_id' }); },
         sendGoogleLogin(credential) { send({ type: 'google_login', credential }); },
-        sendGoogleRegister(credential, username, country) { send({ type: 'google_register', credential, username, country }); },
+        sendGoogleRegister(credential, username, country, firstName, lastName) { send({ type: 'google_register', credential, username, country, firstName, lastName }); },
         sendGetVapidKey() { send({ type: 'get_vapid_key' }); },
         sendPushSubscribe(subscription) { send({ type: 'push_subscribe', subscription }); },
         sendPushUnsubscribe(endpoint) { send({ type: 'push_unsubscribe', endpoint }); },
