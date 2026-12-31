@@ -497,7 +497,48 @@
                 subscribe();
             },
             updateButtons,
+            isIOS,
+            isStandalone,
         };
+    })();
+
+    // --------------------------------------------------------
+    // v143: GET THE APP
+    // Chrome, Edge and Android install with one tap. iPhones and the rest have no
+    // install button for websites, so those players get the steps instead.
+    // --------------------------------------------------------
+    (() => {
+        const btn = document.getElementById('get-app-btn');
+        let installPrompt = null;
+        if (!PushSetup.isStandalone()) btn.style.display = '';
+        window.addEventListener('beforeinstallprompt', (e) => {
+            e.preventDefault(); // our own button asks, when the player wants it
+            installPrompt = e;
+        });
+        window.addEventListener('appinstalled', () => { btn.style.display = 'none'; });
+        btn.addEventListener('click', async () => {
+            if (installPrompt) {
+                const prompt = installPrompt;
+                installPrompt = null; // a browser lets each one be used once
+                prompt.prompt();
+                return;
+            }
+            const steps = PushSetup.isIOS() ? [
+                'Tap the Share button (a square with an arrow pointing up). It may be behind the \u22EF button.',
+                'Scroll down and tap Add to Home Screen.',
+                'Tap Add. The curling rock is now on your phone.',
+            ] : [
+                'Open your browser\u2019s menu (\u22EE or \u2261).',
+                'Choose Install app or Add to Home screen.',
+                'If you do not see it, you may already have the app. If not, open this site in Chrome or Edge.',
+            ];
+            const list = document.getElementById('get-app-steps');
+            list.innerHTML = '';
+            for (const step of steps) list.appendChild(document.createElement('li')).textContent = step;
+            dismissWelcome();
+            showLobbyPanel('get-app-panel');
+        });
+        document.getElementById('get-app-back').addEventListener('click', () => showWelcome());
     })();
 
     // v130: Service worker → page messages (notification tapped while app is open)
@@ -3945,7 +3986,7 @@
 
     // One panel at a time, over the home screen
     function showLobbyPanel(panelId) {
-        const panels = ['lobby-opening-panel', 'lobby-queue-panel', 'lobby-starting-panel', 'auth-panel', 'lobby-friends-panel', 'lobby-leaderboard-panel', 'lobby-history-panel', 'lobby-best-shots-panel', 'play-friend-panel', 'name-panel', 'visitors-panel'];
+        const panels = ['lobby-opening-panel', 'lobby-queue-panel', 'lobby-starting-panel', 'auth-panel', 'lobby-friends-panel', 'lobby-leaderboard-panel', 'lobby-history-panel', 'lobby-best-shots-panel', 'play-friend-panel', 'name-panel', 'visitors-panel', 'get-app-panel'];
         panels.forEach(id => {
             document.getElementById(id).style.display = id === panelId ? 'flex' : 'none';
         });
