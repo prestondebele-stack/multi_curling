@@ -3341,3 +3341,10 @@ body.lesson #line-bar-setting { display: none !important; }
 body.lesson-lock-aim #aim-control,
 body.lesson-lock-spin #controls-panel .two-col,
 body.lesson-lock-weight #weight-control { opacity: 0.45; pointer-events: none; }
+
+/* v143: Get the app */
+#get-app-btn { width: 100%; margin-top: 12px; }
+#get-app-btn small { margin-left: 6px; font-size: 12px; font-weight: 400; color: #aab; }
+#get-app-panel { flex-direction: column; align-items: center; gap: 14px; width: 100%; }
+#get-app-steps { margin: 0; padding-left: 24px; max-width: 340px; color: #dfe6f5; font-size: 16px; line-height: 1.45; text-align: left; }
+#get-app-steps li { margin-bottom: 12px; }
